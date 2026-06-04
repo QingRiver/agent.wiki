@@ -191,7 +191,7 @@ function shouldContinue(state: typeof WeatherState.State): 'tools' | '__end__' {
 
 ### 6. 一次完整请求的消息流（示例）
 
-用户通过 `GET /sample/weather?message=北京今天天气怎么样` 触发，`buildWeatherInput` 注入首条 `HumanMessage` 后 `stream({ streamMode: 'updates' })`：
+用户通过 `GET /sample/weather?message=北京今天天气怎么样` 触发，`buildMessagesInput` 注入首条 `HumanMessage` 后 `stream({ streamMode: 'updates' })`：
 
 | 顺序 | 节点    | `messages` 中新增内容                                                             | 含义                 |
 | ---- | ------- | --------------------------------------------------------------------------------- | -------------------- |
