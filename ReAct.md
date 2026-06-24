@@ -28,7 +28,9 @@ LLM（大语言模型）的 **Tool Call（工具调用/函数调用）** 并不�
 此时，LLM **不会直接输出最终回答**，而是输出一个**结构化的文本（通常是 JSON）**，表示它想调用这个工具。
 
 - **输入：** “帮我查一下明天北京的天气” + 工具列表
-- **LLM 输出：** ```json
+- **LLM 输出：** 
+
+```json
   {
   "name": "get_weather",
   "arguments": {
@@ -39,7 +41,6 @@ LLM（大语言模型）的 **Tool Call（工具调用/函数调用）** 并不�
 
 ```
 
-```
 
 这时候，LLM 的输出流会触发一个状态切换告诉代码程序：“我话写完了，该你干活了”。
 
@@ -113,7 +114,7 @@ ReAct 的工作流程是一个不断循环的动态过程，通常被称为 **Th
 
 ## 最简实现
 
-本仓库用 LangGraph 实现了一个最小 ReAct 环：**Agent 推理 → 按需调工具 → 再回 Agent**，直到模型不再发起 tool call。对应代码为 `apps/server/src/graphs/weatherGraph.ts`，HTTP 入口为 `GET /sample/weather`（SSE，`message` 查询参数可选）。
+本仓库用 LangGraph 实现了一个最小 ReAct 环：**Agent 推理 → 按需调工具 → 再回 Agent**，直到模型不再发起 tool call。对应代码为 `packages/graph/src/weatherGraph.ts`，运行时经 CopilotKit `weather` agent（`graphAgents.ts` 中 `resolveStreamInput` 从 `RunAgentInput` 注入首条 `HumanMessage`）。
 
 ![toolCallGraph](./images/toolCallGraph.png)
 
@@ -153,7 +154,7 @@ const getWeatherTool = tool(
 const llmWithTools = llm.bindTools([getWeatherTool])
 ```
 
-`bindTools` 把工具名、描述、参数 schema 交给模型；模型通过 **description** 判断何时调用 `get_weather`。真实请求在 `apps/server/src/tools/openMeteo.ts` 中完成（地理编码 + 实况），与 LLM 无关。
+`bindTools` 把工具名、描述、参数 schema 交给模型；模型通过 **description** 判断何时调用 `get_weather`。真实请求在 `packages/tools/src/openMeteo.ts` 中完成（地理编码 + 实况），与 LLM 无关。
 
 ### 3. Agent 节点（Thought + 可能的 Action 指令）
 
@@ -191,7 +192,7 @@ function shouldContinue(state: typeof WeatherState.State): 'tools' | '__end__' {
 
 ### 6. 一次完整请求的消息流（示例）
 
-用户通过 `GET /sample/weather?message=北京今天天气怎么样` 触发，`buildMessagesInput` 注入首条 `HumanMessage` 后 `stream({ streamMode: 'updates' })`：
+用户在客户端选择 `weather` graph 并发送「北京今天天气怎么样」时，服务端 `buildMessagesInput` 注入首条 `HumanMessage`，图经 `streamEvents(v3)` + `AguiTransformer` 输出 AG-UI 事件：
 
 | 顺序 | 节点    | `messages` 中新增内容                                                             | 含义                 |
 | ---- | ------- | --------------------------------------------------------------------------------- | -------------------- |
@@ -213,3 +214,216 @@ function shouldContinue(state: typeof WeatherState.State): 'tools' | '__end__' {
 | 4. 结果回传与总结     | `ToolMessage` 回写后，再次进入 `agent`    |
 
 ReAct 在此基础上多了 **条件环**：Observation 之后不结束，而是回到 Agent 做下一轮 Thought，直到满足结束条件。
+
+
+## CLI Loop 实现
+
+CLI 端的 ReAct 循环在 `packages/cli/src/core/agent-loop.ts`，用 **Effect** 编排，不依赖 LangGraph。语义与上文 weather 图一致：**`chat` = Agent 节点，`handleToolCall` = Tools 节点，`while` 条件 = `shouldContinue`**。终端渲染、流式 Markdown、HITL 焦点劫持见 [CLI-交互实现.md](./CLI-交互实现.md)。
+
+### 与 LangGraph 的对应关系
+
+| LangGraph（上文） | CLI `agent-loop.ts` | 说明 |
+| ----------------- | ------------------- | ---- |
+| `messages` 状态通道 | `llmMessages`（`ChatCompletionMessageParam[]`） | LLM 真相，由 `agentLoop` 直接 `push` |
+| `chatbot` 节点 | `yield* chat(llmMessages, schemas)` | 流式调用 Driver，delta 灌入 UI buffer |
+| `shouldContinue` | `toolCalls.length === 0` → `return` | 无 tool call 则结束本轮用户输入 |
+| `ToolNode` | `handleToolCall` | 解析参数 → 可选 HITL → `execute` |
+| `ToolMessage` | `{ role: 'tool', tool_call_id, content }` | 写回 `llmMessages`，下一轮 `chat` 可见 |
+| UI / AG-UI 事件 | `pushUser` / `pushAssistant` / `pushToolResult` | 终端历史投影，与 LLM 历史分离 |
+
+```mermaid
+flowchart LR
+  subgraph loop [agentLoop while true]
+    chat["chat() — Agent"]
+    check{"tool_calls?"}
+    tools["handleToolCall() — Tools"]
+    endNode["return"]
+  end
+
+  chat --> check
+  check -->|否| endNode
+  check -->|是| tools
+  tools --> chat
+```
+
+### 1. 双轨消息：LLM 真相 vs UI 投影
+
+`useConversation` 维护两条并行历史：
+
+| 轨道 | 存储 | 内容 | 消费者 |
+| ---- | ---- | ---- | ------ |
+| **LLM 真相** | `llmMessagesRef` | `system` + `user` + `assistant`（含 `tool_calls`）+ `tool` | `OpenAIDriver.chat()` |
+| **UI 投影** | React `messages` | `user` / `assistant`（Markdown）/ `toolResult`（仅工具名） | Ink `<Static>` 历史区 |
+
+`agentLoop` 每次写入时同步两侧：例如 `llmMessages.push({ role: 'user', ... })` 与 `yield* pushUser(text)` 成对出现。工具执行的完整 result 字符串只进 LLM 轨道；终端只显示 `🔧 get_weather` 一行。
+
+### 2. `agentLoop`：一轮用户输入的完整 ReAct
+
+```typescript
+export function agentLoop(userText: string, tools: ToolDef[], llmMessages: ChatCompletionMessageParam[]) {
+  return Effect.gen(function* () {
+    llmMessages.push({ role: 'user', content: userText })
+    yield* pushUser(userText)
+
+    const schemas = tools.map(t => t.schema)
+    while (true) {
+      const result = yield* chat(llmMessages, schemas.length > 0 ? schemas : undefined)
+      llmMessages.push(result)
+      const content = contentOf(result)
+      if (content)
+        yield* pushAssistant(content)
+
+      const toolCalls = toolCallsOf(result)
+      if (toolCalls.length === 0)
+        return
+
+      for (const tc of toolCalls)
+        yield* handleToolCall(tc, tools, llmMessages)
+    }
+  })
+}
+```
+
+**逐步语义：**
+
+1. **入队用户消息** — 追加到 `llmMessages` 并 `pushUser` 到终端历史。
+2. **`chat()`** — 带当前全量 `llmMessages` 和工具 schema 调 LLM；流式 delta 经 `UI.streaming.append` 实时渲染（`agent-effect.ts`）；结束后 `commit()` 清空 buffer，返回完整 `assistant` 消息。
+3. **助手文本投影** — `contentOf(result)` 抽出文本/refusal（兼容 `content` 为 string 或 part 数组）；非空则 `pushAssistant`，冻结进 `<Static>`。
+4. **刹车** — `toolCallsOf` 无调用则 `return`，本轮结束；否则进入工具链。
+5. **工具链** — 对每个 `tool_call` 顺序执行 `handleToolCall`（OpenAI 常一次只发一个，但 API 允许多个）；全部完成后 `while` 顶部再次 `chat`，形成 **agent → tools → agent → …**。
+
+`agentLoop` 的 Effect requirement 为 `Driver | UI`（由 `chat`、`push*`、`setSpinner`、`tool.confirm` 汇出），在 `useConversation` 里通过 `Layer.succeed` 注入具体实现后 `Effect.runPromise` 执行。
+
+### 3. `chat()`：Agent 节点 + 流式副作用
+
+```typescript
+export function chat(messages, tools?) {
+  return Effect.gen(function* () {
+    const driver = yield* Driver
+    const ui = yield* UI
+    ui.streaming.reset()
+    const result = yield* Effect.promise(() =>
+      driver.chat(messages, tools, (event) => {
+        if (event.type === 'text_delta')
+          ui.streaming.append(event.content)
+      }),
+    )
+    ui.streaming.commit()
+    return result
+  })
+}
+```
+
+与 LangGraph `chatbot` 的差异：CLI 在模型吐字过程中就把 delta 推到终端（Observation 之前的 **Thought 流** 对用户可见）；冻结历史以 Driver 返回的 `result.content` 为准，而非 buffer 快照。
+
+### 4. `handleToolCall`：Tools 节点 + HITL
+
+```typescript
+function handleToolCall(tc, tools, llmMessages) {
+  return Effect.gen(function* () {
+    const name = tc.function.name
+    const tool = tools.find(t => t.schema.function.name === name)
+
+    if (!tool) { /* pushToolResult + tool 消息「未定义」 */ return }
+
+    let args = JSON.parse(tc.function.arguments) // 失败则 {}
+
+    if (tool.confirm) {
+      const confirmed = yield* tool.confirm(args)
+      if (confirmed === null) {
+        // 用户拒绝 → Observation 为「用户拒绝执行」，不 execute
+        return
+      }
+      args = confirmed
+    }
+
+    yield* setSpinner(`正在执行 ${name}...`)
+    result = yield* Effect.promise(() => tool.execute(args)) // catch → 错误字符串
+    yield* setSpinner(null)
+
+    yield* pushToolResult(name, result)
+    llmMessages.push({ role: 'tool', tool_call_id: tc.id, content: result })
+  })
+}
+```
+
+| 阶段 | 行为 | ReAct 角色 |
+| ---- | ---- | ---------- |
+| 查找工具 | `tools.find` by `function.name` | 路由 Action |
+| 未注册 | 写 tool 消息「工具 xxx 未定义」 | 失败 Observation，仍回 Agent |
+| `confirm`（可选） | `yield* tool.confirm(args)`，可多次 `interact` | **人在回路**，挂起 Effect 等用户 |
+| `confirm → null` | 跳过 `execute`，Observation =「用户拒绝执行」 | 用户否决 Action |
+| `execute` | 纯 `Promise`，`setSpinner` 提示 | **Action** 本体 |
+| 成功/失败 | result 字符串写入 `tool` 消息 | **Observation** |
+
+`confirm` 是 `Effect.Effect<Record<string, unknown> | null, never, UI>`，内部通过 `yield* interact({ type: 'modal' | 'select' | ... })` 转出控制权；`UI.interact` 在 React 层用 `Effect.async` 挂起，用户点选后 `respond()` 恢复。与 LangGraph `interrupt()` 不同：CLI 的挂起发生在 **工具执行前**，且由 `ToolDef` 自行编排多步交互，无需 checkpointer。
+
+### 5. `ToolDef`：工具契约
+
+```typescript
+export interface ToolDef {
+  schema: ChatCompletionTool           // 注册给 LLM 的 function 定义
+  execute: (args) => Promise<string>   // 纯异步，不转出控制权
+  confirm?: (args) => Effect<Record<string, unknown> | null, never, UI>  // 可选 HITL
+}
+```
+
+- **`schema`** — 对应上文「步骤 1：注册工具」；`agentLoop` 启动时 `tools.map(t => t.schema)` 传给 `chat()`。
+- **`execute`** — 对应 `ToolNode` 内的真实请求；返回字符串即 Observation 正文。
+- **`confirm`** — CLI 扩展点，LangGraph 侧用 `interrupt()` 实现类似能力（见 [LangGraph-AGUI-人在回路.md](./LangGraph-AGUI-人在回路.md)）。
+
+### 6. 示例：`get_weather` 多步 HITL
+
+`packages/cli/src/agent/weather.ts` 中 `confirm` 串联三步 `interact`：
+
+1. **`input`** — LLM 未给 `city` 时补全城市名  
+2. **`multiSelect`** — 选择附加展示项（天气代码 / 英文名 / 查询时间）  
+3. **`modal`** — 「确认 / 取消」；选取消 → `return null` → `handleToolCall` 写「用户拒绝执行」
+
+`execute` 调用 `@agent/tools` 的 `openMeteo`，与 LangGraph weather 图共用同一套 Open-Meteo 封装。
+
+### 7. 调度入口：`useConversation`
+
+用户回车 → `send(text)` →（若未在流式中）`runChat(text)`：
+
+```typescript
+await Effect.runPromise(
+  agentLoop(text, toolsRef.current, llmMessagesRef.current).pipe(Effect.provide(liveLayer)),
+)
+```
+
+- **`liveLayer`** — `Layer.mergeAll(Driver, UI)`；`UI` 实现闭包持有 `setMessages`、`append`、`setInteraction` 等 React setter。  
+- **队列** — 流式进行中再次回车，消息入 `pendingQueue`，当前 `agentLoop` 跑完后 `shift` 继续，不打断进行中的 ReAct 环。  
+- **单轮边界** — 一次 `agentLoop` 对应用户一条输入；内部 `while` 可含多轮 chat↔tools。
+
+### 8. 一次完整请求的消息流（CLI 示例）
+
+用户发送「北京今天天气怎么样」，工具带 `confirm` 且用户全部确认：
+
+| 顺序 | 代码路径 | `llmMessages` 新增 | UI 投影新增 |
+| ---- | -------- | ------------------ | ----------- |
+| 1 | `pushUser` | `user: 北京今天…` | `user` 绿色行 |
+| 2 | `chat()` 流式 | `assistant` + `tool_calls: get_weather` | 流式 Markdown → `assistant` |
+| 3 | `confirm` ×3 | — | Zone2 交互（input / multiSelect / modal） |
+| 4 | `execute` | — | Spinner「正在执行 get_weather…」 |
+| 5 | `pushToolResult` | `tool: Open-Meteo 实况文本` | `toolResult: 🔧 get_weather` |
+| 6 | `chat()` 再次 | `assistant` 自然语言总结，无 `tool_calls` | 流式 → `assistant` |
+| 7 | `toolCalls.length === 0` | — | `agentLoop` return，`runChat` 可处理下一条队列 |
+
+若用户在 modal 选「取消」，顺序 4–5 变为：无 `execute`，`tool` 内容为「用户拒绝执行」，仍进入顺序 6，由模型向用户解释未查询。
+
+### 9. 辅助函数
+
+- **`toolCallsOf`** — `ts-pattern` 匹配 `role: 'assistant'`，取 `tool_calls ?? []`。  
+- **`contentOf`** — 从 assistant 消息抽出可展示文本（string / part 数组 / `refusal`），供 `pushAssistant`；纯 tool call、无正文时返回空字符串，终端不推空 assistant 气泡。
+
+### 10. 与纯 Tool Call 四步的对照（CLI 版）
+
+| Tool Call 步骤 | CLI 实现 |
+| -------------- | -------- |
+| 1. 注册工具 | `ToolDef.schema` → `chat(..., schemas)` |
+| 2. 模型决策 | `chat()` 返回的 `assistant` + `tool_calls` |
+| 3. 代码执行 | `tool.execute(args)`（前有可选 `confirm`） |
+| 4. 结果回传与总结 | `llmMessages` 追加 `tool` 消息 → `while` 顶部再次 `chat()` |
+
+ReAct 的 **条件环** 即 `while (true)`：`handleToolCall` 写完 Observation 后不 `return`，而是回到 `chat()` 做下一轮 Thought，直到 `toolCallsOf` 为空。

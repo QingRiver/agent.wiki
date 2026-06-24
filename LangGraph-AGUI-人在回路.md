@@ -229,18 +229,9 @@ pnpm exec vitest run packages/graph/src/hitlGraph.test.ts
 3. 等待「正在连接 Agent 运行时…」消失
 4. 发送消息 → 聊天流中出现审批卡 → 批准/拒绝 → 收到收尾文案
 
-### curl 调试
+### 调试说明
 
-```bash
-# Run 1：触发 interrupt
-curl -sk -N -X POST https://localhost:3000/api/agent/hitl/run \
-  -H 'Content-Type: application/json' \
-  -d '{"threadId":"t1","runId":"r1","messages":[{"id":"m1","role":"user","content":"开始"}],"state":{"input":"向 0x123 转账 100 ETH"}}'
-
-# Run 2：resume（需 CopilotKit 或 AG-UI resume 字段；见 resolveResumeFromRunAgentInput）
-```
-
-SSE 帧：`event: agent_event`，`data` 为 AG-UI JSON。
+AG-UI 流统一经 `/copilotkit/*`（CopilotRuntime）输出；本地调试请使用 `https://localhost:5173/hitl` 页面或 `packages/graph` 单元测试（见上文 Vitest 示例）。Resume 字段见 `resolveResumeFromRunAgentInput`。
 
 ---
 
@@ -249,7 +240,7 @@ SSE 帧：`event: agent_event`，`data` 为 AG-UI JSON。
 | 要点 | 实现 |
 |------|------|
 | 中断后释放连接 | `RUN_FINISHED` 发出后 HTTP/SSE 结束；状态在 checkpointer |
-| 并发隔离 | `AgentController` 每次 `agent.clone().run(body)` |
+| 并发隔离 | CopilotRuntime 每次 `agent.clone().run(body)` |
 | 扩展新 HITL 工作流 | 新图 + 新 `*Agent.ts` + `index.ts` 注册；不改 Transformer 核心 |
 | 双路径中断收尾 | `AguiTransformer.finalize()` + `streamGraphAguiEvents` 读 `stream.interrupted` |
 
