@@ -310,27 +310,27 @@ sequenceDiagram
   participant User
   participant App
   participant Hook as useConversation
-  participant Loop as agentLoop
+  participant Agent as agentLoop
   participant Driver as OpenAIDriver
 
   User->>App: 回车发送
   App->>Hook: send(text)
   Hook->>Hook: pushUser → Static 历史
-  Hook->>Loop: Effect.runPromise(agentLoop)
-  Loop->>Driver: chat() 流式
+  Hook->>Agent: Effect.runPromise(agentLoop)
+  Agent->>Driver: chat() 流式
   Driver-->>Hook: text_delta → append
   Hook-->>App: StreamingMarkdown 实时渲染
-  Driver-->>Loop: 完整 assistant 消息
-  Loop->>Hook: commit() + pushAssistant → Static 冻结
+  Driver-->>Agent: 完整 assistant 消息
+  Agent->>Hook: commit() + pushAssistant → Static 冻结
 
   alt 有 tool_calls
-    Loop->>Hook: interact(modal) 挂起
+    Agent->>Hook: interact(modal) 挂起
     Hook-->>App: Zone2 确认 UI
     User->>App: 确认/取消
     App->>Hook: respond()
-    Hook->>Loop: Effect 恢复
-    Loop->>Loop: execute / pushToolResult
-    Loop->>Driver: 再次 chat()
+    Hook->>Agent: Effect 恢复
+    Agent->>Agent: execute / pushToolResult
+    Agent->>Driver: 再次 chat()
   end
 
   Hook->>Hook: 排空 pendingQueue
