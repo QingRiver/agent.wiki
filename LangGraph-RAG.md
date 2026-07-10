@@ -240,14 +240,14 @@ flowchart TD
 ```mermaid
 sequenceDiagram
     autonumber
-    participant U as Client(CopilotKit)
-    participant S as Server(/copilotkit)
-    participant G as kbGraph
-    participant RW as queryRewrite(fetch)
-    participant RR as retrieveAndRerank
-    participant E as 硅基流动 Embedding/Rerank
+    participant U as Client
+    participant S as Server
+    participant G as LangGraph
+    participant RW as Rewrite
+    participant RR as Rerank
+    participant E as Embedding
     participant Q as Qdrant
-    participant L as ChatOpenAI(generate)
+    participant L as ChatOpenAI
 
     U->>S: agent kb run + state.kbId
     S->>G: streamEvents v3 + configurable.kbId
