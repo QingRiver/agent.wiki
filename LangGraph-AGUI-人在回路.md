@@ -347,6 +347,23 @@ CLI 的 `InteractionRequest/Response` 与中性协议 `InterruptRequest/Response
 
 ## 端到端验证
 
+### DevOps CLI（推荐）
+
+```bash
+pnpm devops e2e auth         # 写入 E2E 账号（agent-e2e@cursor.local）
+pnpm devops e2e hitl         # hitlGraph vitest（不需 server）
+pnpm devops e2e hitl-agent   # CopilotKit SSE 全链路（需 pnpm dev）
+```
+
+`hitl-agent` 脚本（`.cursor/skills/devops/scripts/hitl-agent-e2e.ts`）自动完成：
+
+1. 登录 → 建 `hitl` 会话
+2. 首轮 run（用户消息）
+3. 按 `GET /conversations/messages` 的 `pendingInterrupt.type` 依次 resume：`input → select → multiSelect → approval`
+4. 断言最终助手回复含「已批准执行」
+
+与 `packages/graph/src/hitlGraph.test.ts` 使用相同 resume payload。
+
 ### 单元测试
 
 ```bash

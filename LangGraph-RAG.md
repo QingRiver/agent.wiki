@@ -1,184 +1,358 @@
+# 知识库（KB）技术文档
 
-下面是使用现代 **LangGraph.js**（基于最新 `Annotation` 语法）编写的“召回 + 重排 + 生成”完整通关指南。
+> 本文档描述 **当前已实现** 的知识库 RAG 能力，并标注与初版计划的差异及待办项。  
+> 初版计划见 git 历史；下文以仓库代码为准。
 
 ---
 
-## 🛠️ 环境准备
+## 一、目标与范围
 
-首先，安装 Node.js 生态的核心依赖：
+在 Node monorepo（`@agent/*` + LangGraph.js + AG-UI / CopilotKit）上实现企业知识库问答：**文档导入 → 向量入库 → 混合召回 → Rerank → 带引文生成**。
+
+### 实现状态总览
+
+| 阶段 | 内容 | 状态 |
+|------|------|------|
+| P1 | Qdrant + markitdown infra、`@agent/kb` 骨架、env | ✅ |
+| P2 | markitdown / cleaner / chunker | ✅ |
+| P3 | enricher + Qdrant collection schema | ✅（支持 `skipEnrich`） |
+| P4 | hash-rebuild 增量管线 | ✅ |
+| P5 | dense + BM25 混合召回 + RRF | ✅ |
+| P6 | rerank + LLM 兜底 + 引文校验 | ✅（后端） |
+| P7 | kbGraph + AG-UI + `/kb/*` + Copilot `kb` agent | ⚠️ 基本完成；前端无引文 UI |
+| P8 | 导出 / meta CRUD / rerank 调试端点 | ❌ 未做 |
+
+### 技术选型（已落地）
+
+| 维度 | 选型 | 说明 |
+|------|------|------|
+| 向量库 | **Qdrant** | dense 1024 + sparse `text-sparse`（BM25） |
+| Embedding | **硅基流动** `BAAI/bge-m3` | `POST /v1/embeddings`，1024 维 dense |
+| Rerank | **硅基流动** `BAAI/bge-reranker-v2-m3` + DeepSeek LLM 兜底 | top1 < `KB_RERANK_MIN_SCORE` 时 `llmFallback` |
+| Sparse | **Qdrant 内置 BM25**（`QdrantBm25Provider`） | `BgeM3SparseProvider` 预留空壳 |
+| 文档转换 | **markitdown 容器** | `POST /convert`，端口 8200 |
+| 增量 | **hash-rebuild** | `content_hash` 未变则跳过 |
+| 编排 | **LangGraph.js** `kbGraph` | AG-UI 流式 + checkpointer |
+
+### 部署环境
+
+- **开发机**：Qdrant + markitdown 两个 Docker 容器；模型走硅基流动 / DeepSeek API。
+- **集合命名**：运行时 `configurable.kbId`（默认 `env.KB_COLLECTION`，即 `kb_default`）。`QDRANT_COLLECTION_PREFIX` 仅在 infra `.env.example` 中，**代码未使用前缀**。
+
+---
+
+## 二、目录结构（实际）
+
+### 2.1 infra
+
+```
+agent/infra/
+├── qdrant/
+│   ├── docker-compose.yml      # qdrant:latest，6333/6334
+│   ├── .env.example
+│   ├── qdrant_data/            # 持久化（gitignore）
+│   ├── snapshots/              # 快照挂载点
+│   └── README.md
+└── markitdown/
+    ├── docker-compose.yml      # 端口 8200
+    ├── Dockerfile + server.py  # GET /health，POST /convert
+    ├── .env.example
+    └── README.md
+```
+
+统一启停：`pnpm devops infra up kb`（见 `.cursor/skills/devops/SKILL.md`）。
+
+### 2.2 packages/kb
+
+```
+packages/kb/
+├── src/
+│   ├── qdrant/           # client.ts, collection.ts
+│   ├── embedding/        # 硅基流动 /v1/embeddings
+│   ├── rerank/           # client.ts, llmFallback.ts
+│   ├── sparse/           # SparseProvider, QdrantBm25Provider, BgeM3SparseProvider（stub）
+│   ├── ingest/           # markitdown, cleaner, chunker, enricher, pipeline
+│   ├── retrieve/         # queryRewrite, router*, hybridRetriever, reranker, citation
+│   ├── utils/            # chatCompletion.ts, llmJson.ts（图内辅助 LLM，原生 fetch）
+│   ├── types.ts
+│   └── index.ts
+├── fixtures/e2e-policy.md    # E2E 种子文档（电子发票 FAQ 等）
+├── e2e.test.ts               # E2E=1 集成测试
+└── seed.test.ts              # KB_SEED=1 幂等导入
+```
+
+\* `retrieve/router.ts`（`routeIntent`）**已实现但未接入 `kbGraph`**；用户在前端选择 `kb` agent 即走 RAG，不做图内意图路由。
+
+**尚未实现**：`meta/`、`export/pandoc.ts`。
+
+### 2.3 graph / server / client
+
+```
+packages/graph/src/
+├── kbGraph.ts              # rewrite → retrieve → generate
+└── kbGraph.test.ts
+
+packages/protocol/src/
+└── kb.ts                   # KbCitation, KB_CITATIONS_EVENT
+
+apps/server/src/
+├── routes/kb.ts            # /kb/ingest, /ingest/path, /query, /manage
+├── handlers/kb.ts
+├── service/kb.ts
+└── agent/graphAgents.ts    # kb agent + resolveConfigurable(kbId)
+
+apps/client/src/components/copilot/
+├── ConversationChat.tsx    # kb 时挂载 KbAgentState；禁用 Copilot 复制按钮
+└── KbAgentState.tsx        # 注入 agent state.kbId（默认 kb_default）
+```
+
+---
+
+## 三、分阶段实现说明
+
+### P1–P4：导入与入库 ✅
+
+- **ingest 链路**：`markitdown` → `cleaner` → `chunker` →（可选 `enricher`）→ `embedTexts` → `upsertChunks`
+- **hash-rebuild**：`getStoredContentHash` 比对，变更则 `deleteByDocId` 后重建
+- **API**：`POST /kb/ingest`（multipart）、`POST /kb/ingest/path`（JSON 本地路径，供 seed/devops）
+- **enricher**：LangChain `ChatOpenAI`；E2E/seed 使用 `skipEnrich: true` 跳过
+
+### P5–P6：检索与校验 ✅
+
+- **hybridRetrieve**：dense（硅基流动）+ sparse（Qdrant BM25）并发，RRF（k=60），top `KB_RECALL_K`
+- **retrieveAndRerank**：混合召回 → 硅基流动 rerank → top `KB_RERANK_TOPK`；低分走 `llmFallback`（`reject` / `clarify` / `retry_wider`）
+- **validateCitations**：解析 `[n]`，校验 excerpt 是否出现在检索 context；失败附纠错 prompt 重生成（最多 2 次）
+
+### P7：图编排与接入 ⚠️
+
+**实际 `kbGraph` 节点**（无 `route`）：
+
+```
+START → rewrite → retrieve → (条件) → generate → (条件循环) → END
+```
+
+| 节点 | 职责 |
+|------|------|
+| `rewrite` | `rewriteQuery()`；每轮重置 `routeRejected` / `citationRetries` / `retrievedChunks` |
+| `retrieve` | 对改写查询依次 `retrieveAndRerank`；`clarify` 或空结果 → `AIMessage` + `routeRejected`；`retry_wider` 放宽召回 |
+| `generate` | `ChatOpenAI.invoke` 生成 → `validateCitations`；成功时 `config.writer({ name: 'kb_citations', payload })` |
+
+**与初版计划的差异**：
+
+1. **无 `route` 节点**：意图路由由 Copilot 选 agent 完成；`routeRejected` 现表示「检索阶段拒答/追问」，非闲聊回退。
+2. **rerank 在 retrieve 节点内**：通过 `retrieveAndRerank` 封装，非独立图节点。
+3. **辅助 LLM 用 fetch**：`queryRewrite`、`llmFallback` 走 `packages/kb/src/utils/chatCompletion.ts`，避免 LangChain `streamEvents` 把内部 JSON 泄漏到前端。
+4. **生成用 LangChain 流式**：`generate` 复用 `invoke` 返回的 `AIMessage`（保留 messageId），避免重复 `TEXT_MESSAGE_START`。
+5. **`writeAguiAssistantText`** 存在但 **kb 图未使用**；早退回复靠 `AIMessage` 经消息流输出。
+
+**Server API**（均需登录）：
+
+| 端点 | 说明 |
+|------|------|
+| `POST /kb/ingest` | 上传文件导入 |
+| `POST /kb/ingest/path` | 服务端读本地路径导入 |
+| `POST /kb/query` | 直接调 `retrieveAndRerank`（调试用） |
+| `GET /kb/manage` | `listDocumentSummaries` |
+| `POST /kb/debug/rerank` | ❌ 未实现 |
+
+**Client**：
+
+- `KbAgentState` 向 CopilotKit agent 注入 `state.kbId`（默认 `kb_default`）；**暂无库选择器 UI**。
+- 后端推送 `kb_citations` custom event（`packages/protocol`）；**前端未渲染引文面板**（已移除旧「引用来源」浮层）。
+- `messageView` slot 禁用 CopilotKit 自带复制按钮。
+
+### P8：待办 ❌
+
+- `export/pandoc.ts`（markdown → docx/html）
+- `meta/` 虚拟目录 / 标签 / 归属 CRUD
+- `POST /kb/debug/rerank` 调试端点
+- 前端 `kb_citations` 消费与可点击溯源 UI
+
+---
+
+## 四、流程图（当前实现）
+
+### 4.1 ingest
+
+```mermaid
+flowchart TD
+    A[上传 / ingest/path] --> B[markitdown: 转 markdown]
+    B --> C[cleaner: 链接/去噪]
+    C --> D{content_hash 比对}
+    D -->|未变更| Z[跳过]
+    D -->|变更| E[删旧 chunks]
+    E --> F[chunker: 标题树+滑窗]
+    F --> G{skipEnrich?}
+    G -->|否| H[enricher: LLM 摘要/关键词/FAQ]
+    G -->|是| I[embedding + upsert]
+    H --> I
+    I --> J[(Qdrant kbId 集合)]
+```
+
+### 4.2 retrieve（含 rerank，图内 retrieve 节点调用）
+
+```mermaid
+flowchart TD
+    Q[rewritten queries] --> ED[embedding dense]
+    Q --> BM[Qdrant BM25 sparse]
+    ED --> SD[dense search]
+    BM --> SB[sparse search]
+    SD --> RRF[RRF k=60]
+    SB --> RRF
+    RRF --> CE[硅基流动 rerank]
+    CE --> TOP[top KB_RERANK_TOPK]
+    TOP --> CK{top1 >= MIN_SCORE?}
+    CK -->|否| FB[llmFallback: reject/clarify/retry_wider]
+    CK -->|是| OUT[RetrievedChunk[]]
+```
+
+### 4.3 citation
+
+```mermaid
+flowchart TD
+    GEN[generate: LLM 带 n 引用] --> PARSE[validateCitations]
+    PARSE --> CV{引用 ∈ context?}
+    CV -->|否, 未超重试| FIX[HumanMessage 纠错 prompt]
+    FIX --> GEN
+    CV -->|否, 超限| FAIL[AIMessage 失败提示]
+    CV -->|是| OK[AIMessage + kb_citations event]
+```
+
+### 4.4 kbGraph（实际节点）
+
+```mermaid
+flowchart TD
+    S([START]) --> RW[rewrite: queryRewrite fetch]
+    RW --> RET[retrieve: retrieveAndRerank × N 查询]
+    RET -->|routeRejected| E1([END 拒答/未找到])
+    RET -->|有 chunks| GEN[generate: ChatOpenAI 流式]
+    GEN --> CV{引文校验}
+    CV -->|重试| GEN
+    CV -->|通过/失败| E2([END])
+```
+
+> 用户通过 Copilot 选择 `kb` agent 进入此图，无图内 `route` 分支。
+
+---
+
+## 五、端到端时序（Copilot kb agent）
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as Client(CopilotKit)
+    participant S as Server(/copilotkit)
+    participant G as kbGraph
+    participant RW as queryRewrite(fetch)
+    participant RR as retrieveAndRerank
+    participant E as 硅基流动 Embedding/Rerank
+    participant Q as Qdrant
+    participant L as ChatOpenAI(generate)
+
+    U->>S: agent kb run + state.kbId
+    S->>G: streamEvents v3 + configurable.kbId
+    G->>RW: rewrite
+    RW-->>G: ≤2 条查询（含原问）
+    loop 每条查询
+        G->>RR: retrieveAndRerank(kbId, query)
+        RR->>E: embed + rerank
+        RR->>Q: dense + BM25
+        RR-->>G: chunks / fallback
+    end
+    alt 无结果 / clarify
+        G-->>S: AIMessage（拒答文案）
+        S-->>U: 流式文本
+    else 有 chunks
+        G->>L: generate(stream)
+        loop text-delta
+            L-->>G: TEXT_MESSAGE_*
+            G-->>S: aguiEvents
+            S-->>U: CopilotChat 渲染
+        end
+        G->>G: validateCitations
+        G-->>S: CUSTOM kb_citations
+        Note over U: 前端暂未消费引文事件
+    end
+```
+
+---
+
+## 六、关键设计点
+
+1. **查询改写**（`queryRewrite.ts`）：`chatCompletionJson` + fetch；最多 2 条；**始终保留原问**；禁止臆造用户未提及的实体/场景。
+2. **多路召回 RRF**：dense + Qdrant BM25；`SparseProvider` 可插拔，`BgeM3SparseProvider` 未实现。
+3. **引文**：生成要求 `[n]`；`validateCitations` 工程校验；成功时 writer 发 `kb_citations`（协议见 `packages/protocol/src/kb.ts`）。
+4. **动态多库**：`configurable.kbId` / agent `state.kbId` 选 Qdrant collection；前端目前固定 `kb_default`。
+5. **增量 hash-rebuild**：`ingest/pipeline.ts`。
+6. **LLM 分工**：retrieve 辅助（rewrite、fallback）→ **fetch**；enricher、generate → **LangChain ChatOpenAI**。
+
+---
+
+## 七、环境变量与依赖
+
+`packages/env/src/schema.ts`：
+
+| 变量 | 默认 |
+|------|------|
+| `QDRANT_URL` | `http://localhost:6333` |
+| `SILICONFLOW_API_KEY` | optional |
+| `SILICONFLOW_BASE_URL` | `https://api.siliconflow.cn` |
+| `KB_EMBEDDING_MODEL` | `BAAI/bge-m3` |
+| `KB_RERANK_MODEL` | `BAAI/bge-reranker-v2-m3` |
+| `KB_MARKITDOWN_URL` | `http://localhost:8200` |
+| `KB_COLLECTION` | `kb_default` |
+| `KB_RECALL_K` | `20` |
+| `KB_RERANK_TOPK` | `5` |
+| `KB_RERANK_MIN_SCORE` | `0.3` |
+
+另需 `OPENAI_*`（generate / enricher）。compose 端口：`QDRANT_API_PORT`、`KB_MARKITDOWN_PORT`（根 `.env.example`）。
+
+**workspace**：`@agent/kb`、`@agent/protocol`（`KbCitation`）、`packages/graph` 依赖 `@agent/kb`。
+
+---
+
+## 八、DevOps 与验收
+
+### 本地验证（推荐顺序）
 
 ```bash
-npm install @langchain/langgraph @langchain/core @langchain/openai
-
+pnpm devops infra up kb      # Qdrant + markitdown
+pnpm devops e2e seed         # fixtures/e2e-policy.md → kb_default
+pnpm devops e2e kb           # packages/kb 集成测试（E2E=1）
+pnpm dev                       # 另开终端：server + client
+pnpm devops e2e agent          # CopilotKit SSE 全链路
 ```
 
-> **注意**：如果重排打算用 Cohere 的 API，可以加装 `npm install @langchain/cohere`。这里为了通用性，我会在代码中展示如何通过一个标准的 `fetch` 或 SDK 来处理重排节点。
+E2E 账号（`pnpm devops e2e auth`）：`agent-e2e@cursor.local` / `agent-e2e-pass`。
 
----
+### 测试覆盖
 
-## 💻 完整代码实现 (TypeScript/ESM 规范)
+| 文件 | 说明 |
+|------|------|
+| `packages/kb/src/ingest/chunker.test.ts` | cleaner + chunker 单元 |
+| `packages/kb/src/retrieve/citation.test.ts` | 引文 + RRF |
+| `packages/kb/src/e2e.test.ts` | infra 健康、ingest、hybrid、rerank |
+| `packages/kb/src/seed.test.ts` | 幂等种子 |
+| `packages/graph/src/kbGraph.test.ts` | 空检索有回复、第二轮命中、无重复 TEXT_MESSAGE_START |
 
-```typescript
-import { Annotation, StateGraph, START, END } from "@langchain/langgraph";
-import { Document } from "@langchain/core/documents";
-import { ChatOpenAI, OpenAIEmbeddings } from "@langchain/openai";
-import { ChatPromptTemplate } from "@langchain/core/prompts";
+### 代码门禁
 
-// ===================================================
-// 1. 定义图的状态 (State)
-// 使用 LangGraph.js 最新的 Annotation 语法
-// ===================================================
-const GraphState = Annotation.Root({
-  query: Annotation<string>,
-  documents: Annotation<Document[]>,
-  generation: Annotation<string>,
-});
+完成改动后（见根目录 `AGENTS.md`）：
 
-// ===================================================
-// 2. 模拟初始化知识库检索器 (Retriever)
-// ===================================================
-// 实际项目中这里可以换成你的 Pinecone, Milvus, Chroma 或 Elasticsearch 客户端
-// 核心策略：【宁滥勿缺】，粗选召回阶段把数量放大（例如 k: 20）
-const mockRetriever = {
-  invoke: async (query: string): Promise<Document[]> => {
-    console.log(`--- [向量库] 正在检索关键词: "${query}" ---`);
-    return [
-      new Document({ pageContent: "Node.js 是一个基于 Chrome V8 引擎的 JavaScript 运行时。", metadata: { id: 1 } }),
-      new Document({ pageContent: "LangGraph.js 是构建状态化、多 Agent 应用的利器。", metadata: { id: 2 } }),
-      new Document({ pageContent: "今天的天气非常好，适合出去公园散步运动。", metadata: { id: 3 } }), // 噪声文档
-      new Document({ pageContent: "在 RAG 架构中，重排（Rerank）能显著提升大模型回答的准确率。", metadata: { id: 4 } }),
-    ];
-  }
-};
-
-// ===================================================
-// 3. 定义图的节点逻辑 (Nodes)
-// ===================================================
-
-/**
- * 节点一：粗选召回 (Retrieve)
- */
-async function retrieveNode(state: typeof GraphState.State) {
-  console.log("--- [节点] 正在执行：向量库粗选召回 ---");
-  const { query } = state;
-  
-  const retrievedDocs = await mockRetriever.invoke(query);
-  console.log(`成功召回候选文档: ${retrievedDocs.length} 条`);
-  
-  // 返回更新后的状态
-  return { documents: retrievedDocs };
-}
-
-/**
- * 节点二：精选重排 (Rerank)
- * Node.js 生产环境推荐两种做法：
- * 1. 调用 Cohere Rerank API
- * 2. 用 fetch 请求内部的 Python/Triton 算法微服务 (如 BGE-Reranker)
- */
-async function rerankNode(state: typeof GraphState.State) {
-  console.log("--- [节点] 正在执行：精选重排过滤 ---");
-  const { query, documents } = state;
-  
-  if (!documents || documents.length === 0) {
-    return { documents: [] };
-  }
-
-  // --- 方案 A：如果你使用 Cohere Rerank 官方 API ---
-  /*
-  import { CohereRerank } from "@langchain/cohere";
-  const reranker = new CohereRerank({ apiKey: process.env.COHERE_API_KEY, topN: 2 });
-  const rerankedDocs = await reranker.compressDocuments(documents, query);
-  */
-
-  // --- 方案 B：自建本地/微服务重排逻辑 (此处做模拟演示) ---
-  // 生产环境中，你会在这里把 documents 和 query post 给你的 Python 检索服务
-  console.log("模拟调用 Cross-Encoder 模型计算相关性得分...");
-  
-  const rerankedDocs = documents
-    .map(doc => {
-      // 模拟打分：包含 RAG 或 LangGraph 的分数高
-      let score = 0.1;
-      if (doc.pageContent.includes("LangGraph")) score = 0.95;
-      if (doc.pageContent.includes("Rerank")) score = 0.90;
-      if (doc.pageContent.includes("Node.js")) score = 0.80;
-      return { doc, score };
-    })
-    // 按得分从高到低排序
-    .sort((a, b) => b.score - a.score)
-    // 【核心：重排只取 Top N】只要前 2 条最高质的
-    .slice(0, 2)
-    .map(item => item.doc);
-
-  console.log(`重排过滤完成，精选保留文档: ${rerankedDocs.length} 条`);
-  return { documents: rerankedDocs };
-}
-
-/**
- * 节点三：大模型生成 (Generate)
- */
-async function generateNode(state: typeof GraphState.State) {
-  console.log("--- [节点] 正在执行：LLM 答案生成 ---");
-  const { query, documents } = state;
-
-  // 将重排精选后的高分文档拼接
-  const context = documents.map(d => d.pageContent).join("\n\n");
-
-  const prompt = ChatPromptTemplate.fromTemplate(
-    "你是一个 Node.js 专家助手。请严格基于以下精选的上下文回答用户的问题。\n\n" +
-    "【上下文】:\n{context}\n\n" +
-    "【问题】: {query}"
-  );
-
-  const llm = new ChatOpenAI({ modelName: "gpt-4o", temperature: 0 });
-  const chain = prompt.pipe(llm);
-
-  const response = await chain.invoke({ context, query });
-  
-  return { generation: response.content as string };
-}
-
-// ===================================================
-// 4. 编排 LangGraph 工作流
-// ===================================================
-const workflow = new StateGraph(GraphState)
-  // 注册节点
-  .addNode("retrieve", retrieveNode)
-  .addNode("rerank", rerankNode)
-  .addNode("generate", generateNode)
-  
-  // 构建边连接
-  .addEdge(START, "retrieve")    // 起始 -> 召回
-  .addEdge("retrieve", "rerank")  // 召回 -> 重排
-  .addEdge("rerank", "generate")  // 重排 -> 生成
-  .addEdge("generate", END);      // 生成 -> 结束
-
-// 编译图应用
-const app = workflow.compile();
-
-// ===================================================
-// 5. 运行测试
-// ===================================================
-async function main() {
-  const input = {
-    query: "什么是 LangGraph，它在 RAG 中怎么配合重排使用？"
-  };
-  
-  const result = await app.invoke(input);
-  console.log("\n================ 最终生成答案 ================");
-  console.log(result.generation);
-}
-
-main().catch(console.error);
-
+```bash
+pnpm run lint    # 0 error
+pnpm tc          # 0 error
 ```
 
----
+### 已验收能力
 
-## 💡 Node.js 架构下的独有工程建议
+- infra 两容器健康；硅基流动 embedding 1024 维、rerank 打分
+- 文档导入 → hash 增量 → 混合召回 → rerank → 带引文生成（后端）
+- 编造引用被 `validateCitations` 拦截或重试
+- Copilot `kb` agent 流式返回答案；`e2e agent` 可问「怎么开电子发票」
 
-1. **混合检索 (Hybrid Search) 的实现**：
-在 Node.js 中，如果是纯向量检索，可以用 `@langchain/weaviate` 或 `Milvus`。如果要配合传统关键词检索（BM25），推荐直接使用 **Elasticsearch** 或 **Opensearch** 作为统一底层，它们原生支持将 `Dense Vector`（向量）和 `Sparse Vector/BM25`（文本）在一条查询语句中聚合，然后把结果统统扔给 LangGraph 的 `retrieve` 节点。
-2. **跨语言微服务桥接（Python Reranker）**：
-因为绝大多数优秀的重排模型（如 `BAAI/bge-reranker-large`）都是基于 Python (PyTorch/HuggingFace) 生态运行的。在 Node.js 生产架构中，不建议强行用 ONNX 在 Node 进程里硬跑重排模型（会导致 Event Loop 严重阻塞）。
-* **最佳实践**：用 Python FastAPI 把 BGE-Reranker 封装一个 `/v1/rerank` 的 HTTP 接口。
-* 在 Node.js 的 `rerankNode` 节点里，直接用内置的 `globalThis.fetch()` 发送一个 Post 请求即可。这样既利用了 Node.js 高并发 I/O 的图编排优势，又利用了 Python 的 AI 生态。
+### 待完成
+
+- 前端引文 UI（消费 `kb_citations`）
+- P8：导出、meta 管理、rerank 调试 API
+- 多库选择 UI；可选：将 `routeIntent` 接入图或删除死代码
