@@ -1,157 +1,83 @@
-# ReAct
+# `ReAct`
 
-## ToolCall
+这篇文档讲的是：怎么让大模型不只是「嘴上说说」，而是能真正动手干活——查实时天气、查股价、调一个外部 `API`。
 
-> 传参参考[Deepseek的API文档](https://api-docs.deepseek.com/zh-cn/guides/tool_calls)
+要讲清这件事，得分两层：先讲「**工具调用**（`Tool Call`）」这套最朴素的闭环——模型怎么发一张「指令便签」给外部程序去执行、再把结果收回来；再讲「`ReAct`」怎么把「思考」和「行动」交替循环，让模型能搞定那种需要好几步、中间还得看情况调整的复杂任务。
 
-LLM（大语言模型）的 **Tool Call（工具调用/函数调用）** 并不是模型真的去执行了本地代码，而是通过一种“模型决策 $\rightarrow$ 外部执行 $\rightarrow$ 模型总结”的闭环机制来实现的。
+可以把它想成做一道数学大题：先想「这题该用什么方法」（思考），再「列式算一步」（行动），算完「看看结果对不对、还差什么」（观察），再决定下一步——如此循环，直到写出最终答案。大模型自己查不了今天的天气，但它会写一张小纸条递给「机械臂」，机械臂干完把结果递回来，它看了纸条再决定下一步该干什么。`ReAct` 就是把这套「想一步 → 干一步 → 看一眼 → 再想」不停循环，直到任务完成的套路，交给大模型自动跑完。
 
-我们可以把 LLM 想象成一个“智能大脑”**，而工具（Tool）则是它的**“机械臂”。大脑自己不能查天气、算高数，但它会写指令来指挥机械臂去干活。
-
-整个生效过程可以分为以下 **4 个核心步骤**：
-
-### 1. 注册工具（给模型看说明书）
-
-在发起对话时，开发者需要先定义好可用的工具，并作为参数和用户的 Prompt 一起发送给 LLM。
-这些定义通常是 JSON 格式的，包含：
-
-- **工具名称（Name）**
-- **工具功能描述（Description）**
-- 参数列表（Parameters）及其类型和含义
-
-> **💡 核心逻辑：** 这里的“描述”至关重要，LLM 是通过阅读这些文字描述来理解“这个工具是干嘛用的”以及“什么时候该用它”。
-
-### 2. 模型决策（生成调用指令）
-
-当用户提出请求时（例如：“帮我查一下明天北京的天气”），LLM 发现自己的训练数据里没有实时信息，但工具列表里有一个 `get_weather` 的函数。
-
-此时，LLM **不会直接输出最终回答**，而是输出一个**结构化的文本（通常是 JSON）**，表示它想调用这个工具。
-
-- **输入：** “帮我查一下明天北京的天气” + 工具列表
-- **LLM 输出：**
-
-```json
-{
-  "name": "get_weather",
-  "arguments": {
-    "location": "Beijing",
-    "date": "tomorrow"
-  }
-}
-```
-
-这时候，LLM 的输出流会触发一个状态切换告诉代码程序：“我话写完了，该你干活了”。
-
-### 3. 代码执行（外部系统代劳）
-
-**这一步完全是在 LLM 外部（你的代码服务器上）运行的。** 你的后端程序收到 LLM 返回的 JSON 数据后：
-
-1. 解析出函数名 `get_weather` 和参数。
-2. 在本地或者通过 API 真正去执行这个函数（比如请求天气预报网站的 API）。
-3. 得到真实的返回结果（例如：`{"weather": "晴转多云", "temperature": "22°C"}`）。
-
-### 4. 结果回传与最终总结
-
-拿到工具执行的结果后，程序需要把这个结果**喂回给 LLM**。此时发送给 LLM 的对话历史会变成这样：
-
-1. **User:** 帮我查一下明天北京的天气。
-2. **Assistant (LLM):** _【发出工具调用请求：get_weather(location="Beijing")】_
-3. **Tool:** `{"weather": "晴转多云", "temperature": "22°C"}` _(新加的角色和内容)_
-
-LLM 看到这段完整的上下文后，明白工具已经执行完毕，于是结合工具返回的真实数据，组织语言输出最终人类能看懂的回答：
-
-> **Assistant (LLM):** “明天的北京天气是晴转多云，气温大约在 22°C 左右，体感舒适，适合出行哦！”
-
-### 总结
-
-1. 大模型通过工具列表的名称和描述来决定是否调用工具
-2. 大模型本身并不执行工具，而是交还控制权进行等待
-
-## ReAct
-
-**ReAct 架构**（Reasoning and Acting，推理与行动）是 LLM Agent（智能体）领域最具里程碑意义的架构之一。
-
-简单来说，ReAct 的核心思想是：**让大语言模型在执行任务时，一边“思考”（Reasoning），一边“行动”（Acting）。**
-
-### 1. 为什么需要 ReAct？（痛点）
-
-在 ReAct 出现之前，大模型的应用主要有两种流派，但它们都有致命的短板：
-
-- **纯推理派（Reasoning-only）**：例如“思维链（CoT, Chain of Thought）”。模型会在脑子里一步步推导，但它**无法获取外部实时信息**（比如查不到今天的温度或最新的股市），只能闭门造车，导致“一本正经地胡说八道”（幻觉）。
-- **纯行动派（Acting-only）**：例如早期的文本动作生成。模型直接去调用 API 或搜索，但它**缺乏深思熟虑的逻辑指导**。一旦任务稍微复杂，它就会像无头苍蝇一样盲目乱撞，无法有效组合多个工具。
-
-> **ReAct 的解决方案**：将两者结合。
-> “思考”用来决定**下一步该做什么**以及**怎么分析拿到的数据**；“行动”用来**从外部世界获取真实数据**。两者交替进行，形成闭环。
-
-### 2. ReAct 的核心运行机制：Thought-Action-Observation
-
-ReAct 的工作流程是一个不断循环的动态过程，通常被称为 **Thought $\rightarrow$ Action $\rightarrow$ Observation** 循环：
-
-1. **Thought（思考）**：模型分析当前用户提出的目标和当下的处境，思考：“为了解决这个问题，我下一步需要做什么？需要调用什么工具？”
-2. **Action（行动）**：模型输出一个具体的指令，去调用外部工具（如搜索引擎、计算器、数据库等）。
-3. **Observation（观察）**：外部工具执行完毕后，将结果（如搜索到的网页内容、计算结果）返回给模型。
-4. **Next Thought（下一步思考）**：模型结合最新的“观察”结果，再次思考：“我已经拿到了这些数据，问题解决了吗？如果没有，下一步我该怎么做？”
-
-这个循环会一直持续，直到模型认为“我已经找到了最终答案”，然后输出 **Final Answer** 结束。
-
-### 3. ReAct 架构的优势
-
-- **极高的可解释性**：ReAct 打印出的日志就像是人类的“思维白盒”。你可以清清楚楚地看到 AI 是怎么一步步思考的，在哪个环节调用了什么工具，又因为什么产生了偏差，非常便于调试。
-- **动态纠错能力**：如果在“Observation（观察）”阶段发现工具报错或者查不到有用信息，模型会在下一个“Thought（思考）”中自动调整策略（例如更换搜索关键词）。
-- **极大地拓宽了 LLM 的边界**：通过 Action 这一步，大模型不再只是一个“聊天软件”，而是变成了能操控外部世界（发邮件、控制智能家居、查询数据库）的**大脑控制器**。
-
-### 4. 在 LangGraph 等框架中的落地
-
-在现代 Agent 框架（如 LangGraph 或 LangChain）中，ReAct 是最基础的模板。
-
-如果你用过 LangGraph，你会发现它的经典结构就是一个包含两个节点的环：
-
-1. **Agent 节点**（负责 Thought，决定接下来调用哪个 Tool）。
-2. **Tools 节点**（负责 Action 并返回 Observation）。
-3. 通过 `add_conditional_edges`（条件边）在两者之间循环，直到 Agent 决定走向 `END`。
+学界把这套思路叫 **`ReAct`**（Reasoning and Acting，推理与行动），由 [Yao 等 2022](https://arxiv.org/abs/2210.03629) 提出；本仓库在 `LangGraph` 与 `CLI` 两侧都按这个模板落地。
 
 ---
 
-## LangGraph 实现
+## 一、整体链路
 
-本仓库在 `packages/graph/src/` 下用 LangGraph 实现了两个同构的 ReAct 图：**`weatherGraph.ts`**（天气查询，最简形态）与 **`tushareGraph.ts`**（A 股个股分析，引入 MCP 工具适配 + `interrupt()` 人在回路）。两者共享同一种 `agent ↔ tools` 环形结构，区别仅在工具来源与是否需要中断。
+一次靠谱的「让模型动手干活」，至少要过四关：
 
-![toolCallGraph](./images/toolCallGraph.png)
+1. **给得出说明书**：模型得先知道「有哪些工具、每个干什么」；
+2. **会下指令**：模型决定该调哪个工具、传什么参数，并以结构化（通常是 `JSON`）的形式吐出来；
+3. **外部代劳**：真正去查天气 / 调 `API` 的活，在模型外面、你的代码里跑；
+4. **结果回灌**：把执行结果喂回模型，它结合结果组织出人类看得懂的回答。
 
-上图与代码中的节点、边一一对应：
+这就是最朴素的**工具调用闭环**：`模型决策 → 外部执行 → 模型总结`。网上多数科普到这一步就停了——它解决的是「**一步**就能搞定的活」：问天气，调一次 `get_weather`，总结，结束。
 
-| 图节点      | 代码                                  | ReAct 角色                                                     |
-| ----------- | ------------------------------------- | -------------------------------------------------------------- |
-| `__start__` | `addEdge('__start__', 'agent')`       | 用户问题进入图                                                 |
-| `agent`     | `chatbot`/`agent` + `llm.bindTools`   | **Thought**：读历史消息，决定是否调用工具                      |
-| `tools`     | `new ToolNode(tools)`                 | **Action**：执行 tool call；返回值写入消息流即 **Observation** |
-| `__end__`   | `shouldContinue` 返回 `'__end__'`     | 模型给出最终自然语言答复，结束                                 |
+可现实任务常常不是一步到位的。比如「帮我分析一下平安银行这只股」——得先解析股票名（可能重名，得问用户选哪个）、再拉行情、再看月线、中间某步报错了还得换工具重试。一步闭环根本兜不住。`ReAct` 干的事，就是在这套四步闭环之上，加一个**条件循环**：观察完不结束，回到模型再想一步，直到模型认为「我能给最终答案了」为止。
 
-### 一、weatherGraph：最简 ReAct 环
+所以整条链路是这样长的——左侧是四步闭环骨架，右侧是 `ReAct` 加出来的循环：
 
-对应 `packages/graph/src/weatherGraph.ts`。Agent 推理 → 按需调工具 → 再回 Agent，直到模型不再发起 tool call。
-
-#### 1. 状态：只用 `messages` 一条通道
-
-```typescript
-const WeatherState = Annotation.Root({
-  messages: Annotation<BaseMessage[]>({
-    reducer: (x, y) => x.concat(y),
-    default: () => [],
-  }),
-})
+```
+用户问题
+  → 思考(Thought)           【模型】读历史消息，决定下一步调不调工具、调哪个
+  → 行动(Action)            【模型】吐出结构化指令（tool_calls: 工具名 + 参数）
+  → 执行(Execute)           【外部】代码真正去查天气/调 API
+  → 观察(Observation)       【外部】结果回写进消息流，下一轮模型可见
+  → 下一轮思考              【ReAct 循环】回到 Thought，直到模型不再发起调用
+  → 最终答案(Final Answer)
 ```
 
-LangGraph 不单独存「思考 / 观察」字段，而是把 **HumanMessage、AIMessage（含 `tool_calls`）、ToolMessage** 都追加进 `messages`。Agent 每次 `invoke(state.messages)` 时看到的上下文，就是上文「Tool Call 四步」里那套对话历史的结构化版本。
+**为什么需要 `ReAct`，而不是只「纯思考」或只「纯行动」？**
 
-#### 2. 注册工具
+在 `ReAct` 出现之前，大模型的应用大致分两派，各有致命短板：
 
-```typescript
+- **纯推理派**（如思维链 `CoT`）：模型在脑子里一步步推导，但**碰不到外部实时信息**——今天的天气、最新的股价，训练数据里根本没有，只能闭门造车，一本正经地胡说（幻觉）。
+- **纯行动派**（早期动作生成）：模型直接去调 `API`，但**缺深思熟虑的引导**，任务稍微复杂就盲目乱撞，不会把多个工具串成一条线。
+
+`ReAct` 把两者焊在一起：「思考」决定**下一步干什么、怎么分析拿到的数据**；「行动」负责**从外部世界把真实数据捞回来**。两者交替，形成一个会自我纠错的闭环。
+
+---
+
+## 二、核心环节：动机、对比与实现
+
+把链路记成「思考 → 行动 → 观察 → 再思考」最省事。下表只作导航——跳到哪一节，源码摘录就在那一节里。
+
+| 环节 | 详见 |
+|------|------|
+| 注册工具（给说明书） | §2.1 |
+| 思考与决策（`Thought`） | §2.2 |
+| 行动与执行（`Action`） | §2.3 |
+| 观察与回灌（`Observation`） | §2.4 |
+| 刹车与循环（`shouldContinue`） | §2.5 |
+| 人在回路（缺信息 / 危险操作） | §2.6 |
+
+### 2.1 注册工具：给模型看一张「说明书」
+
+**痛点**：模型并不知道你手里有哪些工具、每个工具什么时候该用。你不交代清楚，它要么乱调，要么干脆不调。
+
+**方案**：发起对话时，把可用工具连同说明书一起发给模型。每份说明书长这样——
+
+- **名字**（`name`）：模型用它来「点名」；
+- **描述**（`description`）：这是最关键的一行——模型**靠读这段文字**来判断「这工具干嘛用的、什么时候该用它」；
+- **参数表**（`schema`）：每个参数叫什么、什么类型、什么含义。
+
+描述写得好不好，直接决定模型会不会调对工具。比如「根据城市名称查询当前真实天气」就比「查询天气」强——前者点明了输入是城市名、输出是实况，模型才不会拿经纬度去喂它。
+
+注册时把工具列表绑到模型上（`bindTools`），之后每次对话模型都带着这份说明书：
+
+```ts
+// packages/graph/src/weatherGraph.ts（节选）
 const getWeatherTool = tool(
   async ({ location }) => {
-    try {
-      return await openMeteo.fetchWeatherByCity(location)
-    }
+    try { return await openMeteo.fetchWeatherByCity(location) }
     catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       return `查询「${location}」天气失败：${message}`
@@ -163,17 +89,29 @@ const getWeatherTool = tool(
     schema: z.object({ location: z.string().describe('城市名称，如：北京、上海、Tokyo') }),
   },
 )
-const tools = [getWeatherTool, ...ASK_TOOLS]
 const llmWithTools = llm.bindTools(tools)
 ```
 
-`bindTools` 把工具名、描述、参数 schema 交给模型；模型通过 **description** 判断何时调用 `get_weather`。真实请求在 `@agent/tools` 的 `openMeteo` 中完成（地理编码 + 实况），与 LLM 无关。
+`CLI` 侧没有 `LangGraph` 那种 `bindTools`，而是把工具契约统一成 `ToolDef`，对话开始时把 `schema` 列表递给驱动器：
 
-> **注意：** `tools` 不仅包含 `getWeatherTool`，还展开了一份 `ASK_TOOLS`（`./hitl/ask-tools` 导出的 `ask_input` / `ask_choice` / `ask_multi_choice` / `ask_confirm` 四个中断工具）。这样模型在缺城市名等情况下可主动调 `ask_*` 向用户索取信息，而不是臆测——与 CLI 侧 `interact-tools.ts` 同名同 schema、同语义，只是 graph 侧用 `interrupt()` 暂停图，CLI 侧用 `Effect.async` 挂起。
+```ts
+// packages/cli/src/core/agent-loop.ts（节选）
+const schemas = tools.map(t => t.schema)        // 注册给 LLM 的 function 定义
+const result = yield* chat(llmMessages, schemas.length > 0 ? schemas : undefined)
+```
 
-#### 3. Agent 节点（Thought + 可能的 Action 指令）
+`ToolDef` 比 `LangGraph` 工具多一个 `risk` 字段（`safe` / `sensitive` / `destructive`），用来标记「这个操作危不危险」，后面 §2.6 会用到。
 
-```typescript
+### 2.2 思考与决策（`Thought`）
+
+**痛点**：拿到用户问题后，模型可能需要调工具，也可能根本不需要（比如纯闲聊）。它得自己判断「下一步要不要动手、动哪个」。
+
+**方案**：让模型读一遍**完整的对话历史**（包括之前几轮的工具结果），再决定本轮怎么回。这一步就是 `ReAct` 里的「思考」节点。
+
+`LangGraph` 里它叫 `agent` / `chatbot` 节点：首轮注入一句系统提示（引导模型缺信息时主动问用户、而不是瞎猜），然后带着工具绑定的模型跑一次：
+
+```ts
+// packages/graph/src/weatherGraph.ts — chatbot 节点（节选）
 async function chatbot(state: typeof WeatherState.State) {
   // 首轮注入 system prompt：引导 AI 缺信息时调 ask_* 而非臆测
   const messages = state.messages[0]?.type === 'system'
@@ -184,55 +122,291 @@ async function chatbot(state: typeof WeatherState.State) {
 }
 ```
 
-- 首轮自动注入 `ASK_SYSTEM_PROMPT`（引导使用 `ask_*`）；若首条已是 system 消息则跳过（避免 resume 时重复注入）。
-- 若用户问的是闲聊、或模型认为不需要查天气：返回普通 `AIMessage`，无 `tool_calls` → 走向结束。
-- 若需要查天气：返回带 `tool_calls` 的 `AIMessage`（例如 `get_weather({ location: '北京' })`）→ 交给 `tools` 节点执行。
+`CLI` 侧对应的 `chat()` 更直观一点：流式调用驱动器，模型一边吐字一边把 `delta` 推到终端——也就是说，**观察还没回来之前，思考过程就已经对用户可见**了；冻结进历史的，以驱动器返回的完整结果为准：
 
-#### 4. 条件边：是否进入 Tools
+```ts
+// packages/cli/src/core/agent-effects.ts（节选）
+const result = yield* Effect.promise(() =>
+  driver.chat(messages, tools, (event) => {
+    if (event.type === 'text_delta')
+      ui.streaming.append(event.content)   // 边吐字边渲染
+  }),
+)
+ui.streaming.commit()
+return result
+```
 
-```typescript
+**对比：为什么不直接让模型「一次输出最终答案」？**
+
+因为很多答案模型自己并不知道——今天的天气、最新的股价，不在它的训练数据里。硬让它一次答完，它只会编。`ReAct` 让模型先吐「**我想调某个工具**」这个**意图**（结构化指令，而非最终文本），把「知道什么」和「能查到什么」分开：模型只负责想「该查什么」，外部负责真去查。这一步分开，是后面循环能跑起来的前提。
+
+### 2.3 行动与执行（`Action`）
+
+**痛点**：模型只会「说」不会「做」。它吐出的是一张「我想调 `get_weather({ location: '北京' })`」的便签，便签本身查不了天气。
+
+**方案**：这张便签由**模型外面**的代码接住，真正去执行。执行这一段跟大模型一点关系都没有——就是普通的函数调用 / `API` 请求。
+
+`LangGraph` 用一个现成的 `ToolNode` 干这件事：它解析上一条消息里的 `tool_calls`，按名字找到对应工具执行，把结果包成一条 `ToolMessage`：
+
+```ts
+// packages/graph/src/weatherGraph.ts — 图装配（节选）
+  .addNode('tools', new ToolNode(tools))
+  .addEdge('tools', 'agent')   // 执行完固定回到 agent
+```
+
+`CLI` 侧没有 `ToolNode`，等价的逻辑写在 `handleToolCall` 里，而且多了一道**权限闸门**——执行前先看这工具危不危险：
+
+```ts
+// packages/cli/src/core/agent-loop.ts — handleToolCall（节选）
+const tool = tools.find(t => t.schema.function.name === name)
+
+// 权限闸门：risk≠safe 触发确认；用户取消则跳过执行
+if (tool.risk && tool.risk !== 'safe') {
+  const ok = yield* defaultConfirmGate(name, args)
+  if (!ok) {
+    const msg = '用户拒绝执行'
+    llmMessages.push({ role: 'tool', tool_call_id: tc.id, content: msg })
+    return
+  }
+}
+
+yield* setSpinner(`正在执行 ${name}...`)
+const result = yield* tool.execute(args)   // Effect，error channel 为 never，无需 catch
+llmMessages.push({ role: 'tool', tool_call_id: tc.id, content: result })
+```
+
+**对比：为什么不干脆让模型自己执行代码？**
+
+让一个会胡说的模型直接在你的服务器上跑代码，太危险——它可能删错文件、调错接口、泄露密钥。把「决策」和「执行」切开，模型只签发指令，执行权攥在你代码手里，你才好在中间夹一道确认、一层沙箱、一次日志。这是 `ReAct` 落地时绕不开的安全考量。
+
+### 2.4 观察与回灌（`Observation`）
+
+**痛点**：执行完的结果，模型看不到就等于白干——它没法基于「刚才查到 22 度」去组织回答。
+
+**方案**：把执行结果以一个**新角色**追加回对话历史。在 `LangGraph` 里是 `ToolMessage`；在 `OpenAI` 协议里是 `{ role: 'tool', ... }` 消息。模型下一轮读历史时，这条结果就跟用户的提问、它自己的指令一样，是上下文的一部分。
+
+状态通道也顺理成章：`LangGraph` 不为「思考」「观察」单开字段，而是把 `HumanMessage`、`AIMessage`（含 `tool_calls`）、`ToolMessage` 全往 `messages` 一条通道里追加；`CLI` 侧同理，`llmMessages` 这一条数组就是 LLM 看到的真相：
+
+```ts
+// 状态：只用 messages 一条通道
+const WeatherState = Annotation.Root({
+  messages: Annotation<BaseMessage[]>({
+    reducer: (x, y) => x.concat(y),
+    default: () => [],
+  }),
+})
+```
+
+**对比：为什么「思考」和「观察」要混在同一条消息流里，而不是分开存？**
+
+因为模型一次 `invoke` 时，看到的就是这整段历史。分开存还得每次重新拼装、还容易拼错顺序；混在一条流里，最新的结果天然排在末尾，模型「读完上文再决定下一步」这件事就免费实现了。`ReAct` 循环的本质，就是这条不断变长的消息流。
+
+### 2.5 刹车与循环（`shouldContinue`）
+
+**痛点**：观察回来之后，是该再想一步，还是该结束？没有刹车，循环要么无限转，要么转一次就停。
+
+**方案**：看模型**这轮吐没吐 `tool_calls`**——吐了，说明它还想动手，去执行；没吐，说明它已经能给最终答案了，结束。
+
+`LangGraph` 里这道刹车是一条**条件边**：
+
+```ts
+// packages/graph/src/weatherGraph.ts — shouldContinue
 function shouldContinue(state: typeof WeatherState.State): 'tools' | '__end__' {
   const lastMessage = state.messages.at(-1)
   if (lastMessage && AIMessage.isInstance(lastMessage) && lastMessage.tool_calls?.length)
-    return 'tools'
-  return '__end__'
+    return 'tools'        // 有 tool call → 去执行
+  return '__end__'        // 否则 → 结束
 }
 ```
 
-这是 ReAct 循环的「刹车」：**有 tool call 就去 `tools`，否则 `__end__`**。多轮工具时，每轮都是 `agent → tools → agent → …`，直到某次 Agent 不再发起调用。
+`CLI` 侧没有「边」这东西，等价的判断就落在 `while` 循环顶上——看模型这轮吐没吐 `tool_calls`，吐了接着转，没吐就 `return`：
 
-#### 5. Tools 节点（Action → Observation）
-
-```typescript
-.addNode('tools', new ToolNode(tools))
-.addEdge('tools', 'agent')
+```ts
+// packages/cli/src/core/agent-loop.ts — 刹车（节选）
+const toolCalls = toolCallsOf(result)
+if (toolCalls.length === 0)
+  return                 // 无 tool call → 本轮用户输入结束
+for (const tc of toolCalls)
+  yield* handleToolCall(tc, tools, llmMessages)
+// 带 tool 结果再次回到 while 顶部 chat —— 这就是 agent → tools → agent → …
 ```
 
-`ToolNode` 解析上一条 `AIMessage.tool_calls`，执行 `get_weather`（或 `ask_*`——后者会在工具内 `interrupt()` 暂停整图，等外部 `Command({resume})` 喂回用户输入后继续），把结果写成 **ToolMessage** 追加进 `messages`，然后 **固定回到 `agent`**。Agent 下一轮读取工具结果，组织面向用户的最终回答（对应上文「步骤 4：结果回传与总结」）。
+完整的 `agentLoop`（含入队用户消息、助手文本投影）见 §3.2。
 
-#### 6. 一次完整请求的消息流（示例）
+**对比：为什么不用「固定轮数」刹车（比如最多转 5 次）？**
 
-| 顺序 | 节点    | `messages` 中新增内容                                                             | 含义                 |
-| ---- | ------- | --------------------------------------------------------------------------------- | -------------------- |
-| 1    | `agent` | `HumanMessage`（用户问题）                                                        | 输入                 |
-| 2    | `agent` | `AIMessage` + `tool_calls: [{ name: 'get_weather', args: { location: '北京' } }]` | Thought：决定查天气  |
-| 3    | `tools` | `ToolMessage`（Open-Meteo 返回的实况文本）                                        | Action + Observation |
-| 4    | `agent` | `AIMessage`（自然语言总结，无 `tool_calls`）                                      | Final Answer         |
-| 5    | —       | `shouldContinue` → `__end__`                                                      | 结束                 |
+因为任务该转几轮，事先根本不知道：简单问题 1 轮够，复杂分析可能 3、5 轮。固定上限要么卡死在半路（任务没完成就硬结束），要么白等。「模型这轮还要不要动手」本身，就是最准的结束信号——它不发起调用了，自然就是觉得能答了。所以刹车挂在「意图」上，而不是挂在计时器上。
 
-若工具执行失败，`getWeatherTool` 的 `catch` 会把错误信息作为 **Observation** 字符串返回，Agent 仍可在下一轮向用户说明失败原因，而不是直接抛垮整图。
+### 2.6 人在回路：缺信息时问、危险操作时确认
 
-### 二、tushareGraph：MCP 工具 + interrupt 人在回路
+**痛点**：循环跑起来后，两类情况模型自己兜不住——
 
-对应 `packages/graph/src/tushareGraph.ts`。结构与 weather 图完全一致（`agent` + `tools` + `shouldContinue`），但工具来源和 HITL 方式更复杂：
+1. **缺信息**：用户说「查天气」却没说哪个城市。模型要是硬猜一个城市，就是幻觉的温床。
+2. **危险操作**：比如要发一封邮件、删一条记录。让模型直接干，出事没人拦得住。
 
-1. **工具来源是远程 MCP**：Tushare 的股票数据工具由 `https://api.tushare.pro/mcp` 提供，需要异步建连、`listTools` 拉取，无法像 `getWeatherTool` 那样在模块顶层 `new` 出来。
-2. **懒加载单例**：`getTushareToolset()` 维护模块级 `toolsetPromise`，首次调用才 `createTushareMcp().then(buildTushareToolset)`；建连失败则重置 promise 允许重试。
+**方案**：在这两处把控制权**暂时交还给用户**——把循环挂起，等用户补一句、点个确认，再继续跑。这就是「人在回路」（`HITL`）。
+
+`LangGraph` 侧用 `interrupt()` 把整张图暂停（同时落盘一个 `checkpoint`，进程重启都能续上）：缺名称/代码时弹一个输入框让用户补，多匹配时弹一个选择列表让用户挑。完整的 `resolve_stock` 工具怎么用 `interrupt` 实现「缺名 → 弹输入框 / 多匹配 → 弹选择列表」，见 §五的 tushareGraph 示例。
+
+`CLI` 侧没有 `checkpoint`，改用 `Effect.async` 把循环挂起在进程里：工具执行体里 `yield* interact(...)` 转出控制权，等用户回应后接着跑。挂起点都放在**工具执行前**，语义一致：
+
+| 机制 | `LangGraph` 侧 | `CLI` 侧 |
+|------|---------------|---------|
+| 缺信息，向用户索取 | `ask_*` 工具内 `interrupt()` | `ask_*` 工具内 `yield* interact(...)` |
+| 危险操作，强制确认 | 工具 `risk≠safe` 时……（按需走 `interrupt`） | `defaultConfirmGate`（`risk≠safe` 自动触发） |
+| 挂起方式 | 暂停整图 + `checkpoint` 落盘 | `Effect.async` 挂起，进程内，无持久化 |
+
+`interrupt` 和 `interact` 两套机制形状一致（中断 `payload` 都是 `{ type: 'input' | 'select' | … }`），底层由流式层适配成同一种前端「打断」事件——所以「问用户」这件事，三条实现路径（`LangGraph` 工具、`CLI` 工具、`CLI` 闸门）共用一套 `UI` 协议，没有重复造轮子。
+
+---
+
+## 三、流程实现
+
+前面讲「为什么」和「每个环节怎么做」，这里把整条流水线长什么样画出来。
+
+### 3.1 `ReAct` 环（`agent ↔ tools`）
+
+`LangGraph` 的经典结构就是一个两节点环：`agent` 负责 `Thought`，`tools` 负责 `Action` 并回灌 `Observation`，靠条件边在两者间循环，直到 `agent` 决定走向 `END`。
+
+```mermaid
+flowchart TD
+    S([__start__]) --> AGENT
+    AGENT["agent: 读历史消息<br/>决定是否调工具、调哪个"] --> CK{"末条 AIMessage<br/>有 tool_calls ?"}
+    CK -->|有| TOOLS["tools: 执行 tool call<br/>结果写 ToolMessage 回灌"]
+    TOOLS --> AGENT
+    CK -->|无| E(["__end__: 最终答复"])
+```
+
+| 图节点 | `ReAct` 角色 | 含义 |
+| ------ | ----------- | ---- |
+| `__start__` | 输入 | 用户问题进入图 |
+| `agent` | `Thought` | 读历史消息，决定是否调用工具、调哪个 |
+| `tools` | `Action` + `Observation` | 执行 `tool call`，结果写成 `ToolMessage` 回灌 |
+| `__end__` | `Final Answer` | 模型不再发起调用，给出最终答复，结束 |
+
+### 3.2 `CLI` 的 `while` 环
+
+`CLI` 端不依赖 `LangGraph`，用 `Effect` 编排出**同一个**循环：`chat()` = `agent` 节点，`handleToolCall()` = `tools` 节点，`while` 顶上的判空 = `shouldContinue`。
+
+```mermaid
+flowchart LR
+  subgraph loop [agentLoop while true]
+    chat["chat() — Agent"]
+    check{"tool_calls?"}
+    tools["handleToolCall() — Tools"]
+    endNode["return"]
+  end
+
+  chat --> check
+  check -->|否| endNode
+  check -->|是| tools
+  tools --> chat
+```
+
+整张图落到代码上，就是 `agentLoop`——它是 CLI 侧 ReAct 的「整图」，把上图的四个节点串成一条可跑的 `Effect`。读这段代码时，把 `pushUser` / `pushAssistant` 理解成往终端「投影」历史（与喂给 LLM 的真相分离），`llmMessages.push` 才是模型真正看到的上下文；`while (true)` 就是条件环，`return` 就是刹车：
+
+```ts
+// packages/cli/src/core/agent-loop.ts
+export function agentLoop(userText: string, tools: ToolDef[], llmMessages: ChatCompletionMessageParam[]) {
+  return Effect.gen(function* () {
+    llmMessages.push({ role: 'user', content: userText })
+    yield* pushUser(userText)
+
+    const schemas = tools.map(t => t.schema)
+    while (true) {
+      const result = yield* chat(llmMessages, schemas.length > 0 ? schemas : undefined)
+      llmMessages.push(result)
+      const content = contentOf(result)
+      if (content)
+        yield* pushAssistant(content)
+
+      const toolCalls = toolCallsOf(result)
+      if (toolCalls.length === 0)
+        return
+
+      for (const tc of toolCalls)
+        yield* handleToolCall(tc, tools, llmMessages)
+        // 带 tool 结果再次 chat(react)
+    }
+  })
+}
+```
+
+逐行对照 `ReAct` 三拍：入队用户消息 → 进环；`chat()` 是 `Thought`（顺带把思考过程流式投影给用户）；`toolCallsOf` 为空就 `return`，否则 `handleToolCall` 跑 `Action` 并把 `Observation` 写回 `llmMessages`；环顶再 `chat`，即「观察完回到思考」。
+
+两侧形态不同（图 + 条件边 / `Effect` + `while`），语义一致：**有 `tool call` 就去执行、否则结束；执行结果回灌后回到思考**。
+
+### 3.3 人在回路的中断与续跑
+
+工具执行到一半需要用户介入时，循环**挂起**而不是结束；用户回应后从挂起点**续跑**，`ToolNode` 把工具返回值包成 `Observation` 再回 `agent`。
+
+```mermaid
+flowchart TD
+    A[agent: 决定调 resolve_stock] --> T[tools: 执行]
+    T -->|缺信息/多匹配| IN[interrupt 暂停图]
+    IN -->|用户补全/选择| R[Command resume 续跑]
+    R --> T
+    T -->|拿到结果| O[ToolMessage 回灌]
+    O --> A
+```
+
+---
+
+## 四、端到端时序
+
+从用户问一句「北京今天天气怎么样」，到屏幕上出现流式回答，大致按下面这条时间线走。可以把 `Client` / `Server` / `LangGraph` 理解成「前台点菜 → 后厨总控 → 各工位出锅」。这里特意挑了一个**缺信息**的例子——模型第一轮先 `ask_input` 问城市，第二轮才真正查天气，正好把 `ReAct` 的多轮循环和人在回路都走一遍。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as Client
+    participant S as Server
+    participant G as LangGraph
+    participant A as agent
+    participant T as tools
+
+    U->>S: 用户问题「查天气」（缺城市）
+    S->>G: streamEvents + state
+    G->>A: agent 读取消息
+    A-->>G: AIMessage + tool_calls: ask_input
+    G->>T: tools 执行 ask_input
+    T-->>G: interrupt 暂停（等用户补城市）
+    G-->>S: 中断事件
+    S-->>U: 弹出输入框
+    U->>S: 用户输入「北京」
+    S->>G: Command({ resume })
+    G->>T: 续跑 ask_input
+    T-->>G: ToolMessage「用户回答: 北京」
+    G->>A: agent 读 Observation
+    A-->>G: AIMessage + tool_calls: get_weather
+    G->>T: tools 执行 get_weather
+    T-->>G: ToolMessage（Open-Meteo 实况）
+    G->>A: agent 读实况
+    loop text-delta
+        A-->>G: 流式文本
+        G-->>S: agui 事件
+        S-->>U: 终端渲染
+    end
+    A-->>G: AIMessage（无 tool_calls）最终答复
+    G-->>S: 结束
+    S-->>U: 历史冻结
+```
+
+整条时间线，其实就是把 §一的链路逐拍展开：**思考 → 行动 → 执行 → 观察 → 再思考**，循环两轮，第二轮不再发起调用，于是刹车触发、给出最终答案。`ReAct` 说的「让模型一边想一边干」，落到代码上，就是这么一个会自己转、会中途停下来问你、问完接着转的环。
+
+---
+
+## 五、完整示例：`tushareGraph`（`MCP` 工具 + `interrupt` 人在回路）
+
+前面几节都在讲「`ReAct` 的每个环节是什么、为什么」，这一节把一个真实在跑的图完整摊开——对应 `packages/graph/src/tushareGraph.ts`，做 A 股个股分析。它的 `agent ↔ tools` 环和最简形态完全一样（`agent` + `tools` + `shouldContinue`），区别全在「工具从哪来」和「缺信息时怎么停下来问用户」两处。读懂这个例子，就等于把前面讲的 `Thought` / `Action` / `Observation` / `shouldContinue` / 人在回路，在一套真实代码里全走了一遍。
+
+1. **工具来源是远程 `MCP`**：Tushare 的股票数据工具由 `https://api.tushare.pro/mcp` 提供，需要异步建连、`listTools` 拉取，无法像 `getWeatherTool` 那样在模块顶层 `new` 出来。
+2. **懒加载单例**：`getTushareToolset()` 维护模块级 `toolsetPromise`，首次调用才 `createTushareMcp().then(buildTushareToolset)`；建连失败则重置 `promise` 允许重试。
 3. **`resolve_stock` 用 `interrupt()` 实现人在回路**：缺名称/代码时弹 `input` 中断，多匹配时弹 `select` 中断，复用 `ASK_TOOLS` 的中断协议形状。
 
-#### 1. MCP 工具适配：`mcpToLangchain.ts`
+### 5.1 `MCP` 工具适配：`mcpToLangchain.ts`
 
-`packages/graph/src/mcp/mcpToLangchain.ts` 把远程 MCP 工具适配成 LangChain `DynamicStructuredTool`，供 `ToolNode` 调度：
+`packages/graph/src/mcp/mcpToLangchain.ts` 把远程 `MCP` 工具适配成 `LangChain` `DynamicStructuredTool`，供 `ToolNode` 调度：
 
 ```typescript
 export function mcpToolToLangchainTool(
@@ -255,33 +429,33 @@ export function mcpToolToLangchainTool(
 }
 ```
 
-MCP `inputSchema` 本身就是 JSON Schema，langchain 1.2+ 的 `DynamicStructuredTool.schema` 接受 `JsonSchema7Type`，`bindTools` 时原样转成 OpenAI function。与 CLI 侧 `mcpToolsToToolDefs`（产出 Effect `ToolDef`）对应，但这里产出 langchain 工具供 `ToolNode` 调度。`callTool` 由 `tushareClient.ts` 提供，内部统一打请求日志（发起时间/参数/超时/耗时）。
+`MCP` `inputSchema` 本身就是 `JSON Schema`，`langchain 1.2+` 的 `DynamicStructuredTool.schema` 接受 `JsonSchema7Type`，`bindTools` 时原样转成 `OpenAI` function。与 `CLI` 侧 `mcpToolsToToolDefs`（产出 `Effect` `ToolDef`）对应，但这里产出 `langchain` 工具供 `ToolNode` 调度。`callTool` 由 `tushareClient.ts` 提供，内部统一打请求日志（发起时间/参数/超时/耗时）。
 
-#### 2. 共享 MCP 客户端：`tushareClient.ts`
+### 5.2 共享 `MCP` 客户端：`tushareClient.ts`
 
-`packages/tools/src/mcp/tushareClient.ts` 是 CLI 与 graph 共用的 Tushare MCP 客户端，导出 `createTushareMcp()` 与 `TOKEN_HINT`：
+`packages/tools/src/mcp/tushareClient.ts` 是 `CLI` 与 graph 共用的 Tushare `MCP` 客户端，导出 `createTushareMcp()` 与 `TOKEN_HINT`：
 
 - **传输层回退**：先尝试 `StreamableHTTPClientTransport`，失败回退到 `SSEClientTransport`；两者都带 `Authorization: Bearer <token>` + `X-Tushare-Token` 头。
-- **统一超时**：`MCP_OP_TIMEOUT_MS = 15_000`，`withTimeout` 包裹 `connect` / `listTools`，避免 tushare 服务偶发不响应时永久 hang；超时即 reject，上层 `toolsetPromise` 重置后可重试。
-- **结果格式化**：`formatCallToolResult` 把 MCP `content` 数组（text / resource / image / audio）拼成纯字符串，`isError` 时前缀「错误:」。
+- **统一超时**：`MCP_OP_TIMEOUT_MS = 15_000`，`withTimeout` 包裹 `connect` / `listTools`，避免 tushare 服务偶发不响应时永久 `hang`；超时即 `reject`，上层 `toolsetPromise` 重置后可重试。
+- **结果格式化**：`formatCallToolResult` 把 `MCP` `content` 数组（text / resource / image / audio）拼成纯字符串，`isError` 时前缀「错误:」。
 - **日志**：`listTools` 与每次 `callTool` 都打印 `[tushare-mcp]` 发起/完成/失败日志（含 ts、elapsed、args 前 200 字符、isError、返回长度）。
 
-#### 3. 股票解析纯逻辑：`stockResolve.ts`
+### 5.3 股票解析纯逻辑：`stockResolve.ts`
 
-`packages/tools/src/mcp/stockResolve.ts` 把「名称/代码 → 候选列表」的纯逻辑抽出来，CLI 与 graph 复用：
+`packages/tools/src/mcp/stockResolve.ts` 把「名称/代码 → 候选列表」的纯逻辑抽出来，`CLI` 与 graph 复用：
 
-- `findStockBasicTool(tools)` / `findQueryTool(tools)`：在 MCP 工具列表里找 `stock_basic` 或通用查询工具（候选名 `sdk_call` / `tushare_query` / `get_api_query` / `query` / `call_api`，或 inputSchema 含 `api_name` 的工具）。
-- `buildStockBasicArgs(tool, name, ts_code)`：按工具形态构造参数——`stock_basic` 工具给 `{list_status:'L', ts_code?, name?}`；通用查询工具给 `{api_name:'stock_basic', params: {...}}`（params schema 为 string 时序列化为 JSON 字符串）。
-- `parseStockCandidates(text)`：先尝试 JSON.parse + `extractRows`（兼容 `data` / `items` / `rows` / `result` 数组及 `fields+items` 二维表），失败则正则兜底 `(\d{6}\.[A-Z]{2})\s+([^\n,|]+)`。
-- `queryStockBasic(mcp, queryTool, {name, ts_code})`：组合以上三步，调一次 MCP 返回 `StockCandidate[]`。
+- `findStockBasicTool(tools)` / `findQueryTool(tools)`：在 `MCP` 工具列表里找 `stock_basic` 或通用查询工具（候选名 `sdk_call` / `tushare_query` / `get_api_query` / `query` / `call_api`，或 `inputSchema` 含 `api_name` 的工具）。
+- `buildStockBasicArgs(tool, name, ts_code)`：按工具形态构造参数——`stock_basic` 工具给 `{list_status:'L', ts_code?, name?}`；通用查询工具给 `{api_name:'stock_basic', params: {...}}`（`params` schema 为 string 时序列化为 `JSON` 字符串）。
+- `parseStockCandidates(text)`：先尝试 `JSON.parse` + `extractRows`（兼容 `data` / `items` / `rows` / `result` 数组及 `fields+items` 二维表），失败则正则兜底 `(\d{6}\.[A-Z]{2})\s+([^\n,|]+)`。
+- `queryStockBasic(mcp, queryTool, {name, ts_code})`：组合以上三步，调一次 `MCP` 返回 `StockCandidate[]`。
 
-#### 4. system prompt：`tusharePrompt.ts` + `prompts/tushare.md`
+### 5.4 system prompt：`tusharePrompt.ts` + `prompts/tushare.md`
 
-`packages/tools/src/mcp/tusharePrompt.ts` 读取同目录 `prompts/tushare.md` 模板（A 股个股分析框架：量价 + 月线分析、MCP 工具使用规则），用 `renderPrompt` 把 `${to_day}` 占位替换为当日 `YYYYMMDD`，进程级渲染一次导出为 `TUSHARE_SYSTEM_PROMPT`（单一来源，CLI 与 graph 复用）。
+`packages/tools/src/mcp/tusharePrompt.ts` 读取同目录 `prompts/tushare.md` 模板（A 股个股分析框架：量价 + 月线分析、`MCP` 工具使用规则），用 `renderPrompt` 把 `${to_day}` 占位替换为当日 `YYYYMMDD`，进程级渲染一次导出为 `TUSHARE_SYSTEM_PROMPT`（单一来源，`CLI` 与 graph 复用）。
 
-#### 5. `resolve_stock` 工具：interrupt 人在回路
+### 5.5 `resolve_stock` 工具：`interrupt` 人在回路
 
-`tushareGraph.ts` 内 `createResolveStockTool(mcp)` 构造一个特殊的 LangChain tool，内部用 `interrupt()` 暂停图：
+`tushareGraph.ts` 内 `createResolveStockTool(mcp)` 构造一个特殊的 `LangChain` tool，内部用 `interrupt()` 暂停图——这就是 §2.6 讲的「缺信息时停下来问用户」的完整落地：
 
 ```typescript
 return tool(
@@ -325,9 +499,9 @@ return tool(
 )
 ```
 
-`pickStock` 封装多匹配中断：0 候选返回 `null`，1 候选直返，多候选 `interrupt({type:'select', options})`，外部 `Command({resume:{value}})` 喂回用户所选 `ts_code`。中断 payload 形状（`{type:'select', message, options}` / `{type:'input', message, placeholder}`）与 `ASK_TOOLS` 内联类型一致，由 stream 层 `mapInterruptPayloadToAgUi` 适配为 AG-UI Interrupt。
+读这段时把它对回 `ReAct` 的循环：模型吐 `tool_calls: resolve_stock` 是 `Action`；执行体里两次 `interrupt` 是「工具跑到一半发现缺信息，把图挂起问用户」，用户回应后 `Command({resume})` 续跑，工具返回的 `JSON` 字符串就是 `Observation`，回灌后模型接着想下一步。`pickStock` 封装多匹配中断：0 候选返回 `null`，1 候选直返，多候选 `interrupt({type:'select', options})`，外部 `Command({resume:{value}})` 喂回用户所选 `ts_code`。中断 `payload` 形状（`{type:'select', message, options}` / `{type:'input', message, placeholder}`）与 `ASK_TOOLS` 内联类型一致，由 stream 层 `mapInterruptPayloadToAgUi` 适配为 `AG-UI` `Interrupt`。
 
-#### 6. 工具集装配与懒加载
+### 5.6 工具集装配与懒加载
 
 ```typescript
 async function buildTushareToolset(mcp: TushareMcp): Promise<TushareToolset> {
@@ -352,9 +526,9 @@ async function getTushareToolset(): Promise<TushareToolset> {
 }
 ```
 
-懒加载是为了避免模块加载期强依赖 `TUSHARE_TOKEN`（MCP 需异步建连，与 weatherGraph 顶层构造不同）。
+懒加载是为了避免模块加载期强依赖 `TUSHARE_TOKEN`（`MCP` 需异步建连，与 `weatherGraph` 顶层构造不同）。
 
-#### 7. Agent / Tools 节点
+### 5.7 `agent` / `tools` 节点
 
 ```typescript
 async function agent(state: typeof TushareState.State) {
@@ -373,14 +547,14 @@ async function toolsNode(state: typeof TushareState.State) {
 }
 ```
 
-- 首轮注入 `TUSHARE_SYSTEM_PROMPT` + `ASK_SYSTEM_PROMPT`（拼接），resume 续跑时已含则跳过。
-- `toolsNode` 用 `ToolNode`，它原生识别工具内抛出的 `GraphInterrupt` 并向上抛，图暂停 + checkpoint 落盘，等外部 `Command({resume})` 恢复。
+- 首轮注入 `TUSHARE_SYSTEM_PROMPT` + `ASK_SYSTEM_PROMPT`（拼接），`resume` 续跑时已含则跳过。
+- `toolsNode` 用 `ToolNode`，它原生识别工具内抛出的 `GraphInterrupt` 并向上抛，图暂停 + `checkpoint` 落盘，等外部 `Command({resume})` 恢复。
 
-#### 8. `fixMisplacedToolCalls`：stream 模式 workaround
+### 5.8 `fixMisplacedToolCalls`：stream 模式 workaround
 
-`agent` 节点在 `invoke` 后会对响应跑一遍 `fixMisplacedToolCalls(response)`。背景：langchain 1.4.7 在 `streamEvents`（stream 模式）下聚合 deepseek-v4-flash 的 stream chunks 时，会把 `tool_call` 错误塞进 `content` 数组（元素含 `name`/`args`/`id` 但 `type` 标为 `text`），而 `tool_calls` 字段为空 → `shouldContinue` 误判不调工具。该函数从 `content` 数组提取误放的 tool_call 重建 `tool_calls`，并剥离 `name`/`args` 只留纯 text 块；v4-pro 等正常模型（`tool_calls` 已有值或 content 非数组）直接跳过。
+`agent` 节点在 `invoke` 后会对响应跑一遍 `fixMisplacedToolCalls(response)`。背景：`langchain 1.4.7` 在 `streamEvents`（stream 模式）下聚合 `deepseek-v4-flash` 的 stream chunks 时，会把 `tool_call` 错误塞进 `content` 数组（元素含 `name`/`args`/`id` 但 `type` 标为 `text`），而 `tool_calls` 字段为空 → `shouldContinue` 误判不调工具。该函数从 `content` 数组提取误放的 `tool_call` 重建 `tool_calls`，并剥离 `name`/`args` 只留纯 text 块；`v4-pro` 等正常模型（`tool_calls` 已有值或 `content` 非数组）直接跳过。
 
-#### 9. 图装配
+### 5.9 图装配
 
 ```typescript
 export const tushareGraph = new StateGraph(TushareState)
@@ -391,261 +565,11 @@ export const tushareGraph = new StateGraph(TushareState)
   .addEdge('tools', 'agent')
 ```
 
-`shouldContinue` 与 weather 图完全相同：末条 `AIMessage` 有 `tool_calls` → `'tools'`，否则 `'__end__'`。中断（`resolve_stock` / `ask_*`）发生时图暂停，不进 `shouldContinue`；resume 后从中断点继续执行工具，ToolNode 把工具返回字符串包成 `ToolMessage`，再回 `agent`。
+`shouldContinue` 与 weather 图完全相同：末条 `AIMessage` 有 `tool_calls` → `'tools'`，否则 `'__end__'`。中断（`resolve_stock` / `ask_*`）发生时图暂停，不进 `shouldContinue`；`resume` 后从中断点继续执行工具，`ToolNode` 把工具返回字符串包成 `ToolMessage`，再回 `agent`。
 
-#### 10. 测试覆盖
+### 5.10 测试覆盖
 
 `tushareGraph.test.ts` 两个用例：
 
-1. **可编译**：`tushareGraph.compile({ checkpointer: new MemorySaver() })` 不抛（验证懒加载 MCP，不依赖 `TUSHARE_TOKEN`）。
-2. **resolve_stock 多匹配 interrupt → resume round-trip**：mock MCP 的 `stock_basic` 返回两只候选（平安银行 / 中国平安），喂 `resolve_stock({name:'平安'})` 触发 `select` 中断；`app.getState` 断言 `snapshot.tasks[0].interrupts[0].value` 为 `{type:'select', options:长度2}`；再 `app.stream(new Command({resume:{value:'000001.SZ'}}))`，断言末条 ToolMessage 含 `000001.SZ` + `平安银行`，`snapshot.next` 为空（图结束）。
-
-### 三、与纯 Tool Call 文档的对应关系
-
-| 上文「Tool Call」步骤 | 在本图中的体现                            |
-| --------------------- | ----------------------------------------- |
-| 1. 注册工具           | `tool()` + `llm.bindTools`（weather）/ `mcpToolsToLangchainTools` + `createResolveStockTool` + `ASK_TOOLS`（tushare） |
-| 2. 模型决策           | `agent` 节点输出的 `AIMessage.tool_calls` |
-| 3. 代码执行           | `ToolNode` → `fetchWeatherByCity` / MCP `callTool` / `resolve_stock` |
-| 4. 结果回传与总结     | `ToolMessage` 回写后，再次进入 `agent`    |
-
-ReAct 在此基础上多了 **条件环**：Observation 之后不结束，而是回到 Agent 做下一轮 Thought，直到满足结束条件；tushare 图还多了 **中断**：工具内 `interrupt()` 暂停图等用户输入，resume 后继续。
-
----
-
-## CLI Loop 实现
-
-CLI 端的 ReAct 循环在 `packages/cli/src/core/agent-loop.ts`，用 **Effect** 编排，不依赖 LangGraph。语义与上文 weather/tushare 图一致：**`chat` = Agent 节点，`handleToolCall` = Tools 节点，`while` 条件 = `shouldContinue`**。终端渲染、流式 Markdown、HITL 焦点劫持见 [CLI-交互实现.md](./CLI-交互实现.md)。
-
-### 与 LangGraph 的对应关系
-
-| LangGraph（上文） | CLI `agent-loop.ts` | 说明 |
-| ----------------- | ------------------- | ---- |
-| `messages` 状态通道 | `llmMessages`（`ChatCompletionMessageParam[]`） | LLM 真相，由 `agentLoop` 直接 `push` |
-| `chatbot`/`agent` 节点 | `yield* chat(llmMessages, schemas)` | 流式调用 Driver，delta 灌入 UI buffer |
-| `shouldContinue` | `toolCalls.length === 0` → `return` | 无 tool call 则结束本轮用户输入 |
-| `ToolNode` | `handleToolCall` | 解析参数 → 可选权限闸门 → `execute` |
-| `ToolMessage` | `{ role: 'tool', tool_call_id, content }` | 写回 `llmMessages`，下一轮 `chat` 可见 |
-| 工具内 `interrupt()` | `execute` 内 `yield* interact(...)` | 挂起 Effect 等用户，无需 checkpointer |
-| UI / AG-UI 事件 | `pushUser` / `pushAssistant` / `pushToolResult` | 终端历史投影，与 LLM 历史分离 |
-
-```mermaid
-flowchart LR
-  subgraph loop [agentLoop while true]
-    chat["chat() — Agent"]
-    check{"tool_calls?"}
-    tools["handleToolCall() — Tools"]
-    endNode["return"]
-  end
-
-  chat --> check
-  check -->|否| endNode
-  check -->|是| tools
-  tools --> chat
-```
-
-### 1. 双轨消息：LLM 真相 vs UI 投影
-
-`useConversation`（`packages/cli/src/ui/hooks/use-conversation.ts`）维护两条并行历史：
-
-| 轨道 | 存储 | 内容 | 消费者 |
-| ---- | ---- | ---- | ------ |
-| **LLM 真相** | `llmMessagesRef` | `system` + `user` + `assistant`（含 `tool_calls`）+ `tool` | `OpenAIDriver.chat()` |
-| **UI 投影** | React `messages` | `user` / `assistant`（Markdown）/ `toolResult`（仅工具名） | Ink `<Static>` 历史区 |
-
-`agentLoop` 每次写入时同步两侧：例如 `llmMessages.push({ role: 'user', ... })` 与 `yield* pushUser(text)` 成对出现。工具执行的完整 result 字符串只进 LLM 轨道；终端只显示 `🔧 get_weather` 一行。
-
-### 2. `agentLoop`：一轮用户输入的完整 ReAct
-
-```typescript
-export function agentLoop(userText: string, tools: ToolDef[], llmMessages: ChatCompletionMessageParam[]) {
-  return Effect.gen(function* () {
-    llmMessages.push({ role: 'user', content: userText })
-    yield* pushUser(userText)
-
-    const schemas = tools.map(t => t.schema)
-    while (true) {
-      const result = yield* chat(llmMessages, schemas.length > 0 ? schemas : undefined)
-      llmMessages.push(result)
-      const content = contentOf(result)
-      if (content)
-        yield* pushAssistant(content)
-
-      const toolCalls = toolCallsOf(result)
-      if (toolCalls.length === 0)
-        return
-
-      for (const tc of toolCalls)
-        yield* handleToolCall(tc, tools, llmMessages)
-        // 带 tool 结果再次 chat(react)
-    }
-  })
-}
-```
-
-**逐步语义：**
-
-1. **入队用户消息** — 追加到 `llmMessages` 并 `pushUser` 到终端历史。
-2. **`chat()`** — 带当前全量 `llmMessages` 和工具 schema 调 LLM；流式 delta 经 `UI.streaming.append` 实时渲染（`agent-effect.ts`）；结束后 `commit()` 清空 buffer，返回完整 `assistant` 消息。
-3. **助手文本投影** — `contentOf(result)` 抽出文本/refusal（兼容 `content` 为 string 或 part 数组）；非空则 `pushAssistant`，冻结进 `<Static>`。
-4. **刹车** — `toolCallsOf` 无调用则 `return`，本轮结束；否则进入工具链。
-5. **工具链** — 对每个 `tool_call` 顺序执行 `handleToolCall`（OpenAI 常一次只发一个，但 API 允许多个）；全部完成后 `while` 顶部再次 `chat`，形成 **agent → tools → agent → …**。
-
-`agentLoop` 的 Effect requirement 为 `Driver | UI`（由 `chat`、`push*`、`setSpinner`、`defaultConfirmGate` 汇出），在 `useConversation` 里通过 `Layer.succeed` 注入具体实现后 `Effect.runPromise` 执行。
-
-### 3. `chat()`：Agent 节点 + 流式副作用
-
-```typescript
-export function chat(messages, tools?) {
-  return Effect.gen(function* () {
-    const driver = yield* Driver
-    const ui = yield* UI
-    ui.streaming.reset()
-    const result = yield* Effect.promise(() =>
-      driver.chat(messages, tools, (event) => {
-        if (event.type === 'text_delta')
-          ui.streaming.append(event.content)
-      }),
-    )
-    ui.streaming.commit()
-    return result
-  })
-}
-```
-
-与 LangGraph `chatbot` 的差异：CLI 在模型吐字过程中就把 delta 推到终端（Observation 之前的 **Thought 流** 对用户可见）；冻结历史以 Driver 返回的 `result.content` 为准，而非 buffer 快照。
-
-### 4. `handleToolCall`：Tools 节点 + 权限闸门
-
-```typescript
-function handleToolCall(tc, tools, llmMessages) {
-  return Effect.gen(function* () {
-    const name = tc.function.name
-    const tool = tools.find(t => t.schema.function.name === name)
-
-    if (!tool) {
-      const msg = `工具 ${name} 未定义`
-      yield* pushToolResult(name, msg)
-      llmMessages.push({ role: 'tool', tool_call_id: tc.id, content: msg })
-      return
-    }
-
-    let args: Record<string, unknown> = {}
-    try { args = JSON.parse(tc.function.arguments) as Record<string, unknown> }
-    catch { args = {} }
-
-    // 权限闸门：risk≠safe 触发默认闸门；用户取消则跳过执行
-    if (tool.risk && tool.risk !== 'safe') {
-      const ok = yield* defaultConfirmGate(name, args)
-      if (!ok) {
-        const msg = '用户拒绝执行'
-        yield* pushToolResult(name, msg)
-        llmMessages.push({ role: 'tool', tool_call_id: tc.id, content: msg })
-        return
-      }
-    }
-
-    yield* setSpinner(`正在执行 ${name}...`)
-    const result = yield* tool.execute(args)   // Effect，error channel 为 never，无需 catch
-    yield* setSpinner(null)
-
-    yield* pushToolResult(name, result)
-    llmMessages.push({ role: 'tool', tool_call_id: tc.id, content: result })
-  })
-}
-```
-
-| 阶段 | 行为 | ReAct 角色 |
-| ---- | ---- | ---------- |
-| 查找工具 | `tools.find` by `function.name` | 路由 Action |
-| 未注册 | 写 tool 消息「工具 xxx 未定义」 | 失败 Observation，仍回 Agent |
-| `risk≠safe` | `yield* defaultConfirmGate(name, args)` | **人在回路**，框架强制 modal 确认 |
-| 用户取消 | 跳过 `execute`，Observation =「用户拒绝执行」 | 用户否决 Action |
-| `execute` | `yield* tool.execute(args)`（Effect，可内部 `yield* interact`） | **Action** 本体 |
-| 成功/失败 | result 字符串写入 `tool` 消息 | **Observation** |
-
-`defaultConfirmGate`（`packages/cli/src/core/confirm-gate.ts`）就是 `yield* interact({type:'modal', title:'⚠️ 权限确认', ...})`，与 `interact-tools.ts` 的 `ask_*` 工具共用同一套 UI 确认区机制，零新增组件。与 LangGraph 侧的区别：graph 用 `interrupt()` 暂停整图 + checkpointer 落盘；CLI 用 `Effect.async` 挂起 Effect 循环，无持久化，只在进程内挂起。两者都把挂起点放在 **工具执行前**。
-
-### 5. `ToolDef`：工具契约
-
-```typescript
-type ToolRisk = 'safe' | 'sensitive' | 'destructive'
-
-export interface ToolDef {
-  schema: ChatCompletionFunctionTool           // 注册给 LLM 的 function 定义
-  execute: (args) => Effect.Effect<string, never, UI>   // 可 yield* interact，error channel 为 never
-  risk?: ToolRisk                              // 默认 'safe'；risk≠safe 触发 defaultConfirmGate
-}
-```
-
-- **`schema`** — 对应上文「步骤 1：注册工具」；`agentLoop` 启动时 `tools.map(t => t.schema)` 传给 `chat()`。
-- **`execute`** — 对应 `ToolNode` 内的真实请求；是一个 Effect，可 `yield* interact(...)` 转出控制权（`interact-tools.ts` 的 `ask_*` 即靠此机制），返回字符串即 Observation 正文。error channel 为 `never`，工具内部须自行消化异常（如 `Effect.match`）。
-- **`risk`** — CLI 扩展点。`risk='safe'`（默认）直接执行；`risk≠safe` 执行前自动触发 `defaultConfirmGate`。工具若需更友好的自定义确认，由 AI 在调用前主动调 `ask_confirm` 工具完成。
-
-### 6. interact 工具：AI 主导的人机交互
-
-`packages/cli/src/agent/interact-tools.ts` 导出四个 `risk='safe'` 的 `ToolDef`：`ask_input` / `ask_choice` / `ask_multi_choice` / `ask_confirm`，与 graph 侧 `ASK_TOOLS` 同名同 schema、同语义。`execute` 内部 `yield* interact({type: 'input'|'select'|'multiSelect'|'modal', ...})` 挂起 Effect 等用户响应，返回 `用户回答/选择:...` 字符串作为 Observation。
-
-与 `defaultConfirmGate` 的区别：
-
-- **interact 工具**：AI 主导的开放交互（提问/选择/请用户拍板），`risk='safe'`，不走闸门，AI 自行决定何时调用。
-- **confirmGate**：框架强制的安全确认（`risk≠safe` 触发），AI 绕不过。
-- 两者底层共用 `I_UI.interact` + 确认区组件，零新增 UI 机制。
-
-### 7. 示例：`get_weather`（无 confirm，参数索取交 AI）
-
-`packages/cli/src/agent/weather.ts` 的 `weatherTool`：
-
-- `schema`：`get_weather(city, extras?)`，`extras` 枚举 `code` / `english` / `time`；description 明确「若用户未提供城市或附加展示项，先用 ask_input / ask_multi_choice 询问，不要臆测」。
-- `execute`：Effect 内依次 `openMeteo.getCoordinates(city)` → `openMeteo.getCurrentWeather(lat, lon)`，每步用 `Effect.match` 消化异步错误为返回字符串（找不到城市 / 查询失败）；按 `extras` 拼装气温、天气代码、英文名、查询时间。
-- 无 `confirm` 字段，无 `risk`（默认 `safe`）。参数索取（补城市、选附加项）完全交由 AI 调用 `ask_input` / `ask_multi_choice` 完成，而非工具内部多步交互。
-
-`execute` 调用 `@agent/tools` 的 `openMeteo`，与 LangGraph weather 图共用同一套 Open-Meteo 封装。
-
-### 8. 调度入口：`useConversation`
-
-用户回车 → `send(text)` →（若未在流式中）`runTurn(text)`：
-
-```typescript
-await Effect.runPromise(
-  agentLoop(text, toolsRef.current, llmMessagesRef.current).pipe(Effect.provide(liveLayer)),
-)
-```
-
-- **`liveLayer`** — `Layer.mergeAll(Layer.succeed(Driver, driver), Layer.succeed(UI, {...}))`；`UI` 实现闭包持有 `pushHistory`、`streaming`、`interact`（`Effect.async` 挂起）、`setSpinner` 等。
-- **队列** — 流式进行中再次回车，消息入 `pendingQueueRef`，当前 `agentLoop` 跑完后 `shift` 继续，不打断进行中的 ReAct 环。
-- **单轮边界** — 一次 `agentLoop` 对应用户一条输入；内部 `while` 可含多轮 chat↔tools。
-
-### 9. 一次完整请求的消息流（CLI 示例）
-
-用户发送「北京今天天气怎么样」，`weatherTools` + `interactTools` 均注册：
-
-| 顺序 | 代码路径 | `llmMessages` 新增 | UI 投影新增 |
-| ---- | -------- | ------------------ | ----------- |
-| 1 | `pushUser` | `user: 北京今天…` | `user` 绿色行 |
-| 2 | `chat()` 流式 | `assistant` + `tool_calls: ask_input`（若缺城市） | 流式 Markdown → `assistant` |
-| 3 | `ask_input` execute | — | Zone2 交互（input） |
-| 4 | `pushToolResult` | `tool: 用户回答:北京` | `toolResult: 🔧 ask_input` |
-| 5 | `chat()` 再次 | `assistant` + `tool_calls: get_weather` | 流式 → `assistant` |
-| 6 | `execute` | — | Spinner「正在执行 get_weather…」 |
-| 7 | `pushToolResult` | `tool: Open-Meteo 实况文本` | `toolResult: 🔧 get_weather` |
-| 8 | `chat()` 再次 | `assistant` 自然语言总结，无 `tool_calls` | 流式 → `assistant` |
-| 9 | `toolCalls.length === 0` | — | `agentLoop` return，`runTurn` 可处理下一条队列 |
-
-若用户在 `ask_confirm`（`risk≠safe` 工具的闸门）选「取消」，则无 `execute`，`tool` 内容为「用户拒绝执行」，仍进入下一轮 `chat()`，由模型向用户解释未执行。
-
-### 10. 辅助函数
-
-- **`toolCallsOf`** — `ts-pattern` 匹配 `role: 'assistant'`，取 `tool_calls ?? []` 并过滤 `type === 'function'`。
-- **`contentOf`** — 从 assistant 消息抽出可展示文本（string / part 数组 / `refusal`），供 `pushAssistant`；纯 tool call、无正文时返回空字符串，终端不推空 assistant 气泡。
-
-### 11. 与纯 Tool Call 四步的对照（CLI 版）
-
-| Tool Call 步骤 | CLI 实现 |
-| -------------- | -------- |
-| 1. 注册工具 | `ToolDef.schema` → `chat(..., schemas)` |
-| 2. 模型决策 | `chat()` 返回的 `assistant` + `tool_calls` |
-| 3. 代码执行 | `tool.execute(args)`（前有可选 `defaultConfirmGate`；execute 内可 `interact`） |
-| 4. 结果回传与总结 | `llmMessages` 追加 `tool` 消息 → `while` 顶部再次 `chat()` |
-
-ReAct 的 **条件环** 即 `while (true)`：`handleToolCall` 写完 Observation 后不 `return`，而是回到 `chat()` 做下一轮 Thought，直到 `toolCallsOf` 为空。
+1. **可编译**：`tushareGraph.compile({ checkpointer: new MemorySaver() })` 不抛（验证懒加载 `MCP`，不依赖 `TUSHARE_TOKEN`）。
+2. **`resolve_stock` 多匹配 `interrupt` → `resume` round-trip**：mock `MCP` 的 `stock_basic` 返回两只候选（平安银行 / 中国平安），喂 `resolve_stock({name:'平安'})` 触发 `select` 中断；`app.getState` 断言 `snapshot.tasks[0].interrupts[0].value` 为 `{type:'select', options:长度2}`；再 `app.stream(new Command({resume:{value:'000001.SZ'}}))`，断言末条 `ToolMessage` 含 `000001.SZ` + `平安银行`，`snapshot.next` 为空（图结束）。
