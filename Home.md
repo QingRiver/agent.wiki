@@ -23,4 +23,5 @@
 |------|------|
 | [CLI-交互实现.md](./CLI-交互实现.md) | 终端三区布局、Markdown 流式渲染、历史冻结、HITL 与消息队列 |
 | [文本编辑器.md](./文本编辑器.md) | AI 修订编辑器：Yjs 正文、流式 MR、润色时序、接受/拒绝 |
+| [GTD.md](./GTD.md) | GTD 任务系统：行模型同步、EntityRow、透视/Filter DSL、重复规则 |
 
