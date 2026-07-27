@@ -147,17 +147,11 @@ ReAct 结构：`agent ↔ tools`，`shouldContinue` 看 `AIMessage.tool_calls`�
 
 ## 中断如何被捕获
 
-两条路径汇聚到同一套 AG-UI 收尾事件：
-
-### 1. Transformer 内（`finalize`）
-
-`packages/graph/src/stream/aguiTransformer.ts`：`process` 处理 `method === 'tasks'` 时，从 `event.params.data.interrupts[]` 收集 `InterruptPayload`（以 `interruptId` 去重）到 `#interrupts` Map。
-
-run 结束时 `finalize()`：若 `#interrupts` 非空且 `aguiRunContext.current` 已设置，调用 `buildInterruptFinalizeEvents` 发出收尾事件。
-
-### 2. Server 兜底（`streamGraphAguiEvents`）
+权威路径在 server 边界：
 
 `apps/server/src/agent/streamGraphAguiEvents.ts`：若 `aguiEvents` 流结束时尚无 `RUN_FINISHED`，且 `stream.interrupted === true && stream.interrupts.length > 0`，用 `stream.output` 作 snapshot 调 `buildInterruptFinalizeEvents` 补发。否则补发 `RUN_FINISHED { outcome: { type: 'success' } }`。
+
+`AguiTransformer` 只映射过程事件（tools / messages / custom），不负责 interrupt / `RUN_FINISHED` 收尾。
 
 ---
 
@@ -402,7 +396,7 @@ AG-UI 流统一经 `/copilotkit/*`（CopilotRuntime）输出；connect 时由 `C
 | 并发隔离 | CopilotRuntime 每次 `agent.clone().run(body)` |
 | 协议中性 | `@agent/protocol` 统一 6 type；langgraph/CLI 各做薄映射 |
 | 扩展新 HITL 工作流 | 新图 + `GRAPH_AGENT_DEFINITIONS` 条目；复用 `ASK_TOOLS`；不改 Transformer 核心 |
-| 双路径中断收尾 | `AguiTransformer.finalize()` + `streamGraphAguiEvents` 读 `stream.interrupted` |
+| 中断收尾 | `streamGraphAguiEvents` 读 `stream.interrupted` 调 `buildInterruptFinalizeEvents` |
 | 刷新不丢中断 | checkpoint → `extractPendingInterruptFromSnapshot` → REST `threadState` + `CheckpointConnectRunner` 补发 |
 | resume 路由靠 id | `resume[].interruptId` 必填；多中断按 id 索引 |
 

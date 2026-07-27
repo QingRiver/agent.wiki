@@ -79,8 +79,8 @@ await app.streamEvents(input, { version: 'v3', transformers: [aguiTransformerFac
 | `tools` | `ToolsEventData` | `TOOL_CALL_*` | `mapToolsEventDataToAgUi` |
 | `messages` | `MessagesEventData` | `TEXT_MESSAGE_*` + `REASONING_MESSAGE_*` | `mapMessagesEventDataToAgUi` |
 | `custom` | 节点 `config.writer({ name, payload })` | `CUSTOM { name, value }`；或 `name==='agui'` 时解包为原生 AG-UI 事件 | `pushCustomEvent` |
-| `tasks` | `data.interrupts[]` | （暂存，run 结束在 `finalize` 发出） | `collectTaskInterrupts` |
-| `values` | 图状态快照 | （暂存 `#lastValues`，供中断收尾 `STATE_SNAPSHOT`） | `process` 内赋值 |
+
+`tasks` / `values` 不再由 Transformer 消费；中断收尾见 Server `streamGraphAguiEvents`。
 
 `AguiMappedEvent` 联合类型：`AguiToolEvent | AguiTextMessageEvent | AguiReasoningEvent | CustomEvent | StateSnapshotEvent | RunFinishedEvent`。
 
@@ -173,18 +173,17 @@ async function agent(state, config: LangGraphRunnableConfig) {
 | `extensions.toolEvents` | `AguiToolEvent` | 仅工具 AG-UI 事件；单测/调试 |
 | `extensions.messageEvents` | `AguiTextMessageEvent` | 仅 `TEXT_MESSAGE_*`（不含 reasoning） |
 | `extensions.customEvents` | `CustomEvent` | 仅 CUSTOM 事件（不含 `agui` 解包出的原生事件） |
-| `extensions.aguiEvents` | `AguiMappedEvent` | **主通道**：上述合并 + `finalize()` 中断收尾 |
+| `extensions.aguiEvents` | `AguiMappedEvent` | **主通道**：过程事件合并（tools / messages / custom） |
 
 `aguiEvents` 内事件顺序与图执行中 `process` 调用顺序一致（tool / message / custom 交错时按到达顺序合并）。
 
 
 ## AguiTransformer 生命周期
 
-1. **`init()`** — 创建四个 channel，重置 `#textMessageState`（`activeMessageId`/`activeReasoningMessageId`）、`#lastValues`、`#interrupts`、`#emittedRunFinished`。
-2. **`process(event)`** — 按 method 映射并 `push` 到对应 channel；`tasks` 只收集 interrupt，不立即 yield；`values` 缓存快照。
-3. **`finalize()`** — 若 `#interrupts` 非空且 `aguiRunContext.current` 有 `threadId`/`runId`，调用 `buildInterruptFinalizeEvents`（`emitLegacyCustom: true`，附带 `#lastValues` 作 `snapshot`）写入 `aguiEvents`，遇 `RUN_FINISHED` 置 `#emittedRunFinished = true`，最后清空 `#interrupts`。
+1. **`init()`** — 创建四个 channel，重置 `#textMessageState`（`activeMessageId`/`activeReasoningMessageId`）。
+2. **`process(event)`** — 按 method 映射并 `push` 到对应 channel（tools / messages / custom）。
 
-`aguiRunContext`（`packages/graph/src/stream/aguiRunContext.ts`，仅 `{ current? }` 模块级单例）由 Server 在每次 run 开始时设置，供 `finalize` 填充 `RUN_FINISHED.threadId/runId`。
+interrupt / `RUN_FINISHED` **不在** Transformer 内收尾，由 Server `streamGraphAguiEvents` 在 `aguiEvents` 结束后按 `stream.interrupted` 补发。
 
 
 ## 中断 finalize 事件
@@ -223,8 +222,6 @@ async function agent(state, config: LangGraphRunnableConfig) {
 ```typescript
 yield { type: EventType.RUN_STARTED, threadId, runId, input }
 
-aguiRunContext.current = { threadId, runId }
-
 const stream = await graph.streamEvents(streamInput, {
   version: 'v3',
   configurable: { thread_id: threadId },
@@ -247,16 +244,16 @@ if (streamError != null) throw streamError
 
 收尾逻辑（在 `try` 内，drain 完成后）：
 
-- 若已收到的 `aguiEvents` 中**尚无** `RUN_FINISHED` 且 `stream.interrupted`：用 `stream.interrupts` + `await stream.output`（作 `snapshot`）再调 `buildInterruptFinalizeEvents`（与 transformer `finalize()` 双路径兜底）。
+- 若已收到的 `aguiEvents` 中**尚无** `RUN_FINISHED` 且 `stream.interrupted`：用 `stream.interrupts` + `await stream.output`（作 `snapshot`）调 `buildInterruptFinalizeEvents`。
 - 若尚无 `RUN_FINISHED` 且未中断：发 `RUN_FINISHED`，`outcome: { type: 'success' }`。
-- 若已有 `RUN_FINISHED`（中断 finalize 已发）：不再重复发。
+- 若已有 `RUN_FINISHED`：不再重复发。
 
 异常处理（`catch`）：
 
 - 打印 `[streamGraphAguiEvents]` 错误日志（stream 内部错误不会被 honoBridge 捕获，否则终端无线索）。
 - 若尚无 `RUN_FINISHED`，发 `RUN_ERROR { message }`。**不再发 `RUN_FINISHED`**——`RUN_ERROR` 已是 ag-ui 终态，再发 `RUN_FINISHED` 会让 ag-ui client 抛 `AGUIError`。
 
-`finally`：`ConversationService.touch(userId, threadId)` 刷新会话，`delete aguiRunContext.current`。
+`finally`：`ConversationService.touch(userId, threadId)` 刷新会话。
 
 各 agent 定义在 `apps/server/src/agent/graphAgents.ts` 的 `GRAPH_AGENT_DEFINITIONS`，只需提供 `description` 与 `resolveStreamInput`。当前注册：`claudeAgent`、`simple`、`simpleToolCall`、`weather`、`obsidian`、`hitl`、`tushare`、`writer`。
 
@@ -294,7 +291,6 @@ await Promise.all([
 | 文本/推理映射 | `packages/graph/src/stream/mapMessagesToAgUi.ts` |
 | 中断映射 | `packages/graph/src/stream/mapInterruptToAgUi.ts` |
 | Resume 解析 | `packages/graph/src/stream/resolveResumeInput.ts` |
-| Run 上下文 | `packages/graph/src/stream/aguiRunContext.ts` |
 | 中性中断协议 + writer 域 | `packages/protocol/src/index.ts`、`packages/protocol/src/writer.ts` |
 | Server 编排 | `apps/server/src/agent/streamGraphAguiEvents.ts` |
 | Agent 注册 | `apps/server/src/agent/graphAgents.ts` |
