@@ -406,7 +406,7 @@ sequenceDiagram
 
 ### 5.1 `MCP` 工具适配：`mcpToLangchain.ts`
 
-`packages/graph/src/mcp/mcpToLangchain.ts` 把远程 `MCP` 工具适配成 `LangChain` `DynamicStructuredTool`，供 `ToolNode` 调度：
+`packages/graph/src/tools/mcpToLangchain.ts` 把远程 `MCP` 工具适配成 `LangChain` `DynamicStructuredTool`，供 `ToolNode` 调度：
 
 ```typescript
 export function mcpToolToLangchainTool(

@@ -1,6 +1,6 @@
 # CLI 交互实现
 
-本文描述 `packages/cli` 中终端交互的技术实现，涵盖 **Markdown 流式渲染**、**思考过程（reasoning）流式**、**历史消息布局**、**中断与人在回路（HITL）**。业务循环（ReAct）见 [ReAct.md](./ReAct.md)；Web 端 HITL 见 [LangGraph-AGUI-人在回路.md](./LangGraph-AGUI-人在回路.md)。
+本文描述 `packages/cli` 中终端交互的技术实现，涵盖 **Markdown 流式渲染**、**思考过程（reasoning）流式**、**历史消息布局**、**中断与人在回路（HITL）**。业务循环（ReAct）见 [ReAct.md](./ReAct.md)；Web 端 HITL 见 [HITL.md](./HITL.md)。
 
 ---
 
@@ -382,7 +382,7 @@ const respond = (response: Omit<InteractionResponse, 'interruptId'>) => {
 
 ### 6. 中性协议对齐
 
-`core/interrupt-protocol.ts` 把 CLI 的 `InteractionRequest/Response` 与中性协议 `@agent/protocol` 的 `InterruptRequest/Response` 互转（差异仅在 CLI 请求不带 `interruptId`，由 hook 挂起时生成）。本期仅做过程对齐，不做持久化，使 CLI 中断可作为中性协议的一等公民被消费（未来 CLI 直连 server / 接入 hooks 事件中断时复用）。
+`core/interrupt-protocol.ts` 把 CLI 的 `InteractionRequest/Response` 与中性协议 `@agent/proto` 的 `InterruptRequest/Response` 互转（差异仅在 CLI 请求不带 `interruptId`，由 hook 挂起时生成）。本期仅做过程对齐，不做持久化，使 CLI 中断可作为中性协议的一等公民被消费（未来 CLI 直连 server / 接入 hooks 事件中断时复用）。
 
 ### 7. 端到端一轮对话
 
@@ -461,7 +461,7 @@ sequenceDiagram
 | `string-width` | 表格列宽测量 |
 | `supports-hyperlinks` | OSC8 终端超链接检测 |
 | `openai` | 流式 Chat Completions |
-| `@agent/protocol` | 中性中断协议（InterruptRequest/Response） |
+| `@agent/proto` | 中性中断协议（InterruptRequest/Response） |
 | `@agent/tools` | Tushare MCP 客户端 / openMeteo / 股票解析 |
 | `@modelcontextprotocol/sdk` | MCP 客户端 |
 

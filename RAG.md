@@ -135,8 +135,8 @@ packages/graph/src/
 ├── kbGraph.ts              # `rewrite` → `retrieve` → `generate`
 └── kbGraph.test.ts
 
-packages/protocol/src/
-└── kb.ts                   # KbCitation, KB_CITATIONS_EVENT
+packages/proto/src/
+└── kb.ts
 
 apps/server/src/
 ├── routes/kb.ts            # /kb/ingest, /ingest/path, /query, /manage
@@ -558,10 +558,10 @@ export function validateCitations(answer: string, chunks: RetrievedChunk[]) {
 }
 ```
 
-图节点把「校验失败 → 回灌纠错消息 → 再 `generate`」做成条件边；通过后则用 `config.writer` 推送 `kb_citations` 自定义事件：
+图节点把「校验失败 → 回灌纠错消息 → 再 `generate`」做成条件边；通过后把 `[n]` 写成 GFM 脚注写入 `AIMessage`（**不再**发 `kb_citations` CUSTOM）：
 
 ```ts
-// packages/graph/src/kbGraph.ts — generateNode / afterGenerate（节选）
+// packages/graph/src/nodes/kb/generate.ts（节选）
 if (!validation.ok && state.citationRetries < MAX_CITATION_RETRIES) {
   return {
     messages: [new HumanMessage(validation.correctionPrompt ?? '请修正引用后重答。')],
@@ -569,12 +569,14 @@ if (!validation.ok && state.citationRetries < MAX_CITATION_RETRIES) {
   }
 }
 
-config.writer?.({
-  name: KB_CITATIONS_EVENT,
-  `payload`: { citations: validation.citations },
-})
-return { messages: [response as AIMessage], citations: validation.citations }
+const markdown = answerWithMarkdownFootnotes(answer, validation.citations)
+return {
+  messages: [new AIMessage({ content: markdown })],
+  citations: validation.citations,
+}
 ```
+
+澄清分支（retrieve / `kb_search`）用 `formatClarifyMarkdown` 产出 Markdown，由客户端 `@agent/markdown`（含 `marked-footnote`）渲染。
 
 ---
 
@@ -631,7 +633,7 @@ flowchart TD
     CV -->|否, 未超重试| FIX[HumanMessage 纠错 prompt]
     FIX --> GEN
     CV -->|否, 超限| FAIL[AIMessage 失败提示]
-    CV -->|是| OK[AIMessage + kb_citations event]
+    CV -->|是| OK[AIMessage + Markdown 脚注]
 ```
 
 ### 4.4 kbGraph（整图编排）
@@ -688,7 +690,7 @@ sequenceDiagram
             S-->>U: CopilotChat 渲染
         end
         G->>G: validateCitations
-        G-->>S: CUSTOM kb_citations
+        G-->>S: AIMessage（Markdown 脚注）
         Note over U: 前端暂未消费引文事件
     end
 ```

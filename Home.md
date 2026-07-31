@@ -14,8 +14,8 @@
 
 | 文档 | 内容 |
 |------|------|
-| [LangGraph-AGUI-事件映射.md](./LangGraph-AGUI-事件映射.md) | v3 `ProtocolEvent` 映射、`AguiTransformer`、扩展通道、Server 消费 |
-| [LangGraph-AGUI-人在回路.md](./LangGraph-AGUI-人在回路.md) | `interrupt()`、审批 UI、resume 全链路 |
+| [AGUI.md](./AGUI.md) | v3 `ProtocolEvent` 映射、`AguiTransformer`、扩展通道、Server 消费 |
+| [HITL.md](./HITL.md) | `interrupt()`、审批 UI、resume 全链路与时序 |
 
 ## 交互
 
