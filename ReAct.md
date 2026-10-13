@@ -366,7 +366,7 @@ sequenceDiagram
     participant T as tools
 
     U->>S: 用户问题「查天气」（缺城市）
-    S->>G: streamEvents + state
+    S->>G: graph.stream + state
     G->>A: agent 读取消息
     A-->>G: AIMessage + tool_calls: ask_input
     G->>T: tools 执行 ask_input
@@ -384,7 +384,7 @@ sequenceDiagram
     G->>A: agent 读实况
     loop text-delta
         A-->>G: 流式文本
-        G-->>S: agui 事件
+        G-->>S: messages 事件
         S-->>U: 终端渲染
     end
     A-->>G: AIMessage（无 tool_calls）最终答复
@@ -499,7 +499,7 @@ return tool(
 )
 ```
 
-读这段时把它对回 `ReAct` 的循环：模型吐 `tool_calls: resolve_stock` 是 `Action`；执行体里两次 `interrupt` 是「工具跑到一半发现缺信息，把图挂起问用户」，用户回应后 `Command({resume})` 续跑，工具返回的 `JSON` 字符串就是 `Observation`，回灌后模型接着想下一步。`pickStock` 封装多匹配中断：0 候选返回 `null`，1 候选直返，多候选 `interrupt({type:'select', options})`，外部 `Command({resume:{value}})` 喂回用户所选 `ts_code`。中断 `payload` 形状（`{type:'select', message, options}` / `{type:'input', message, placeholder}`）与 `ASK_TOOLS` 内联类型一致，由 stream 层 `mapInterruptPayloadToAgUi` 适配为 `AG-UI` `Interrupt`。
+读这段时把它对回 `ReAct` 的循环：模型吐 `tool_calls: resolve_stock` 是 `Action`；执行体里两次 `interrupt` 是「工具跑到一半发现缺信息，把图挂起问用户」，用户回应后 `Command({resume})` 续跑，工具返回的 `JSON` 字符串就是 `Observation`，回灌后模型接着想下一步。`pickStock` 封装多匹配中断：0 候选返回 `null`，1 候选直返，多候选 `interrupt({type:'select', options})`，外部 `Command({resume:{value}})` 喂回用户所选 `ts_code`。中断 `payload` 形状（`{type:'select', message, options}` / `{type:'input', message, placeholder}`）与 `ASK_TOOLS` 内联类型一致，经 `updates.__interrupt__` 的 `{ id, value }` 送到卡片。
 
 ### 5.6 工具集装配与懒加载
 
@@ -552,7 +552,7 @@ async function toolsNode(state: typeof TushareState.State) {
 
 ### 5.8 `fixMisplacedToolCalls`：stream 模式 workaround
 
-`agent` 节点在 `invoke` 后会对响应跑一遍 `fixMisplacedToolCalls(response)`。背景：`langchain 1.4.7` 在 `streamEvents`（stream 模式）下聚合 `deepseek-v4-flash` 的 stream chunks 时，会把 `tool_call` 错误塞进 `content` 数组（元素含 `name`/`args`/`id` 但 `type` 标为 `text`），而 `tool_calls` 字段为空 → `shouldContinue` 误判不调工具。该函数从 `content` 数组提取误放的 `tool_call` 重建 `tool_calls`，并剥离 `name`/`args` 只留纯 text 块；`v4-pro` 等正常模型（`tool_calls` 已有值或 `content` 非数组）直接跳过。
+`fixMisplacedToolCalls` 处理 langchain 在 `graph.stream` 的 messages 模式下聚合 `deepseek-v4-flash` 时，把 `tool_call` 错放进 `content` 数组（元素含 `name`/`args`/`id` 但 `type` 标为 `text`）、`tool_calls` 为空的情况。该函数从 `content` 重建 `tool_calls`，并剥离 `name`/`args` 只留纯 text 块。
 
 ### 5.9 图装配
 

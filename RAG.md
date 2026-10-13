@@ -144,9 +144,8 @@ apps/server/src/
 ├── service/kb.ts
 └── agent/graphAgents.ts    # kb agent + resolveConfigurable(kbId)
 
-apps/client/src/components/copilot/
-├── ConversationChat.tsx    # kb 时挂载 KbAgentState；禁用 Copilot 复制按钮
-└── KbAgentState.tsx        # 注入 agent state.kbId（默认 kb_default）
+apps/client/web/src/components/assistant/
+└── AssistantGraphRuntime.tsx  # POST /graphs/kb/stream
 ```
 
 ---
@@ -480,7 +479,7 @@ export function buildContextFromChunks(chunks: RetrievedChunk[]): string {
 }
 ```
 
-再由 `kbGraph` 的 `generateNode` 拼系统提示并 `invoke`（流式由上层 `streamEvents` 推给前端）：
+再由 `kbGraph` 的 `generateNode` 拼系统提示并 `invoke`（流式由上层 `graph.stream` 推给前端）：
 
 ```ts
 // packages/graph/src/kbGraph.ts — generateNode（节选）
@@ -670,7 +669,7 @@ sequenceDiagram
     participant L as ChatOpenAI
 
     U->>S: agent kb run + state.kbId
-    S->>G: streamEvents v3 + configurable.kbId
+    S->>G: graph.stream + configurable.kbId
     G->>RW: rewrite
     RW-->>G: ≤2 条查询（含原问）
     loop 每条查询
@@ -685,9 +684,9 @@ sequenceDiagram
     else 有 chunks
         G->>L: generate(stream)
         loop text-delta
-            L-->>G: TEXT_MESSAGE_*
-            G-->>S: aguiEvents
-            S-->>U: CopilotChat 渲染
+            L-->>G: messages
+            G-->>S: LangGraph SSE
+            S-->>U: assistant-ui 渲染
         end
         G->>G: validateCitations
         G-->>S: AIMessage（Markdown 脚注）

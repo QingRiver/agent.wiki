@@ -10,12 +10,11 @@
 | [RAG.md](./LangGraph-RAG.md) | 基于知识库的RAG实例 |
 
 
-## AG-UI
+## 图流
 
 | 文档 | 内容 |
 |------|------|
-| [AGUI.md](./AGUI.md) | v3 `ProtocolEvent` 映射、`AguiTransformer`、扩展通道、Server 消费 |
-| [HITL.md](./HITL.md) | `interrupt()`、审批 UI、resume 全链路与时序 |
+| [HITL.md](./HITL.md) | `interrupt()`、审批卡、`command.resume` |
 
 ## 交互
 
